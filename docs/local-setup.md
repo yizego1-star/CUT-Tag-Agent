@@ -1,5 +1,44 @@
 # 本地使用
 
+## 导入已计算的结果
+
+将一批获准使用的结果放在 `data/result_packages/<批次编号>/`，打开「样本库 → 导入计算结果」，点击「检查结果包」。先用仓库自带的 `examples/synthetic-demo/` 对照文件格式。表用 UTF-8 的 TSV，文件路径默认相对于同一结果包。
+
+| 文件 | 常用列 |
+| --- | --- |
+| `samples.tsv` | `sample_id`、`role`（`target` 或 `igg`）、`control_id`、`reference`。匹配 IgG 用样本编号，缺项填 `NA`。可登记 `condition`、`biological_replicate`。 |
+| `run_manifest.tsv` | `sample_id`、`kind`、`path`、`reference`、`scope`。批次共用的 `chrom_sizes` 行留空样本编号。全基因组结果用 `whole_genome`。 |
+| `qc.tsv` | `sample_id`、`effective_fragments`，有外标时附 `spikein_fragments`。 |
+| `peak_qc.tsv` | `peak_set_id`、`sample_id`、`peak_count`、`overlapping_fragments`、`total_fragments`、`frip`。每套峰分别记录目标和 IgG。 |
+
+轨道用 `coverage` 登记，附 `normalization` 和 `bin_bp`。无 IgG 峰和带 IgG 峰分别用 `baseline_peaks` 和 `with_igg_peaks` 登记，附 `peak_set_id`、`control_id`、`peak_mode`、`qvalue`、`blacklist_applied`。双端 FASTQ 用 `fastq_r1` 和 `fastq_r2`，宿主 BAM 及索引用 `bam` 和 `bai`。热图用 `tss_heatmap`，矩阵用 `tss_matrix`。
+
+| 下游 `kind` | 文件内容 |
+| --- | --- |
+| `replicate_qc` | TSV，含 `sample_a`、`sample_b`、`correlation` |
+| `consensus_peaks`、`counts` | 统一峰 BED 的第四列为 `peak_id`。计数 TSV 第一列为同一个 `peak_id`，后面是各样本的原始整数计数。 |
+| `diff_peaks` | TSV，含 `peak_id`、`log2FC`、`fdr`，可附 `contrast` |
+| `peak_annotation`、`motif_enrichment` | 注释 TSV 含 `peak_id`、`region`、`nearest_gene`、`distance_to_tss`。Motif TSV 含 `motif`、`fdr`。 |
+
+### 在自己的结果包上使用模型
+
+导入、查看轨道和报告只在本机处理。需要模型复核时，用自己的 `.env` 配置并通过「接入设置」的连通检查。获得数据使用授权后，将范围登记到本机的 `.local/result_package_review_authorization.json`。下面的批次、样本、对照、服务地址和模型名应与获准使用的信息一致。
+
+```json
+{
+  "schema": "cuttag_paired_qc_v1",
+  "source": "explicit_user_reply",
+  "package_id": "my-results",
+  "sample_ids": ["my-target"],
+  "control_id": "my-igg",
+  "base_url": "https://your-model-provider.example/v1",
+  "model": "your-model-name",
+  "allowed": ["settings", "baseline", "spikein", "experiment_context", "comparison"]
+}
+```
+
+可在结果页预览拟发送的统计。当前配对模型协议需要同口径的两条 BigWig、两套已计算候选峰、匹配 IgG 和登记过的 spike-in 信息。外标的 `spikein_addition_stage`、`spikein_dose_pg`、`spikein_cells_per_dose` 填在样本表，计数在 `qc.tsv`。模型复核使用统计摘要，身份、坐标、路径和原始文件留在本机。
+
 ## 基础分析
 
 在项目根目录构建工具镜像。

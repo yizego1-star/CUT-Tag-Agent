@@ -1,0 +1,222 @@
+"""Validate and report downstream results delivered in a local result package."""
+import csv
+import math
+
+from .result_packages import chrom_sizes, value
+
+
+DELIVERABLES = {
+    'replicate_qc': '重复一致性',
+    'consensus_peaks': '统一峰集',
+    'counts': '原始片段计数矩阵',
+    'diff_peaks': '组间差异峰',
+    'peak_annotation': '峰注释',
+    'motif_enrichment': 'Motif 富集',
+    'pathway_enrichment': '通路富集（可选）',
+}
+TABLE_COLUMNS = {
+    'replicate_qc': ('sample_a', 'sample_b', 'correlation'),
+    'diff_peaks': ('peak_id', 'log2FC', 'fdr'),
+    'peak_annotation': ('peak_id', 'region', 'nearest_gene', 'distance_to_tss'),
+    'motif_enrichment': ('motif', 'fdr'),
+    'pathway_enrichment': ('term', 'fdr'),
+}
+COLUMN_ALIASES = {'log2FoldChange': 'log2FC', 'padj': 'fdr', 'FDR': 'fdr'}
+PREVIEW_LIMIT = 8
+
+
+def numeric(text, low, high, *, allow_missing=False):
+    if allow_missing and text in ('', 'NA'):
+        return
+    number = float(text)
+    if not math.isfinite(number) or not low <= number <= high:
+        raise ValueError('数值范围无效')
+
+
+class DownstreamResults:
+    def __init__(self, package, sample_id):
+        self.package, self.sample_id = package, sample_id
+        self.reference = package.pair(sample_id)['target']['reference']
+        self.prefix = f'/api/result-packages/{package.id}/{sample_id}'
+        self.samples = {sid for (sid,), row in package.samples.items() if row['reference'] == self.reference}
+
+    def registered(self, kind):
+        return self.package.manifest.get((self.sample_id, kind, self.reference)) or self.package.manifest.get(('', kind, self.reference))
+
+    def artifact(self, kind):
+        row = self.registered(kind) if kind in DELIVERABLES else None
+        if not row:
+            raise ValueError('该下游产物尚未登记')
+        path = self.package.finished_file(row)
+        extension = '.bed' if kind == 'consensus_peaks' else '.tsv'
+        if path.suffix.lower() != extension:
+            raise ValueError(f'此项需要 {extension} 文件')
+        return path, f'{kind}{extension}'
+
+    def consensus(self, path):
+        reference, _ = self.package.asset(self.sample_id, 'reference.chrom.sizes')
+        sizes = chrom_sizes(reference)
+        peaks, preview = set(), []
+        with path.open(encoding='utf-8') as stream:
+            for line_number, line in enumerate(stream, 1):
+                if not line.strip() or line.startswith(('#', 'browser ', 'track ')):
+                    continue
+                fields = line.split()
+                if len(fields) < 4:
+                    raise ValueError(f'第 {line_number} 行缺少坐标或 peak_id')
+                chrom, start, end, peak_id = fields[:4]
+                if peak_id in peaks or peak_id == 'NA' or not 0 <= int(start) < int(end) <= sizes.get(chrom, 0):
+                    raise ValueError(f'第 {line_number} 行的峰编号或坐标无效')
+                peaks.add(peak_id)
+                if len(preview) < PREVIEW_LIMIT:
+                    preview.append(fields[:4])
+        return peaks, {'count': len(peaks), 'columns': ['染色体', '起点', '终点', '峰编号'], 'preview': preview}
+
+    def table(self, kind, path, peaks):
+        if kind in ('counts', 'diff_peaks') and peaks is None:
+            raise ValueError('请先交付可核对的统一峰集 BED')
+        preview, seen, count = [], set(), 0
+        with path.open(encoding='utf-8-sig', newline='') as stream:
+            reader = csv.reader(stream, delimiter='\t', strict=True)
+            fields = next(reader, [])
+            if kind != 'counts':
+                fields = [COLUMN_ALIASES.get(key, key) for key in fields]
+            if not fields or len(fields) != len(set(fields)):
+                raise ValueError('表头为空或包含重复列')
+            if kind == 'counts':
+                if fields[0] != 'peak_id' or len(fields) < 2 or not set(fields[1:]) <= self.samples:
+                    raise ValueError('计数表首列应为 peak_id，其余列需为已登记的样本')
+                shown = fields[:7]
+            else:
+                required = TABLE_COLUMNS[kind]
+                if not set(required) <= set(fields):
+                    raise ValueError(f'需要列 {"、".join(required)}')
+                shown = [*required, *[key for key in ('contrast', 'baseMean', 'pvalue', 'peak_overlap') if key in fields]]
+            for items in reader:
+                if not items:
+                    continue
+                if len(items) != len(fields):
+                    raise ValueError(f'第 {reader.line_num} 行的列数不一致')
+                row = dict(zip(fields, (item.strip() for item in items)))
+                try:
+                    if kind == 'counts':
+                        peak_id = row['peak_id']
+                        if peak_id not in peaks or peak_id in seen or any(int(row[key]) < 0 for key in fields[1:]):
+                            raise ValueError('峰编号重复、超出统一峰集或计数无效')
+                        seen.add(peak_id)
+                    elif kind == 'diff_peaks':
+                        if row['peak_id'] not in peaks:
+                            raise ValueError('峰编号未在统一峰集登记')
+                        numeric(row['log2FC'], -math.inf, math.inf, allow_missing=True)
+                        for key, high in (('fdr', 1), ('pvalue', 1), ('baseMean', math.inf)):
+                            numeric(row.get(key, ''), 0, high, allow_missing=True)
+                    elif kind == 'replicate_qc':
+                        if row['sample_a'] == row['sample_b'] or not {row['sample_a'], row['sample_b']} <= self.samples:
+                            raise ValueError('重复一致性表的样本未登记或相同')
+                        numeric(row['correlation'], -1, 1, allow_missing=True)
+                    elif kind == 'peak_annotation':
+                        if not row['peak_id'] or not row['region']:
+                            raise ValueError('峰编号或注释区域缺失')
+                        if value(row, 'distance_to_tss'):
+                            int(row['distance_to_tss'])
+                    else:
+                        numeric(row['fdr'], 0, 1, allow_missing=True)
+                except (ValueError, OverflowError) as exc:
+                    raise ValueError(f'第 {reader.line_num} 行：{exc}') from None
+                count += 1
+                if len(preview) < PREVIEW_LIMIT:
+                    preview.append([row[key] for key in shown])
+        if kind == 'counts' and seen != peaks:
+            raise ValueError('计数矩阵的峰编号未覆盖统一峰集')
+        return {'count': count, 'columns': shown, 'preview': preview}
+
+    def inspect(self):
+        results, peaks = [], None
+        for kind, label in DELIVERABLES.items():
+            entry = {'kind': kind, 'label': label}
+            if not self.registered(kind):
+                results.append({**entry, 'status': 'missing'})
+                continue
+            try:
+                path, filename = self.artifact(kind)
+                if kind == 'consensus_peaks':
+                    peaks, preview = self.consensus(path)
+                else:
+                    preview = self.table(kind, path, peaks)
+                results.append({**entry, **preview, 'status': 'ready', 'url': f'{self.prefix}/downstream/{kind}', 'filename': filename})
+            except (ValueError, OSError, csv.Error) as exc:
+                results.append({**entry, 'status': 'invalid', 'message': str(exc)})
+        return results
+
+
+def result_report(package_id, case, downstream):
+    """Export the checked local numbers without introducing scientific conclusions."""
+    metric_rows = {'baseline': '无 IgG 找峰', 'comparison': '带 IgG 找峰'}
+
+    def stats(label, row):
+        igg = row.get('igg')
+        return f'| {label} | {row["peak_count"]:,} | {row["target"]["frip"]:.2%} | {format(igg["frip"], ".2%") if igg else "—"} |'
+
+    report = [f'# CUT&Tag 结果报告 {package_id}', '', f'- 目标样本 {case["sample_id"]}',
+              f'- 参考基因组 {case["reference"]}', f'- 匹配 IgG {case["control_id"] or "未登记"}', '',
+              '## 候选峰和落峰比例', '']
+    header = ['| 结果 | 候选峰数 | 目标落峰比例 | IgG 落峰比例 |', '| --- | ---: | ---: | ---: |']
+    if case['metrics']:
+        report.extend(header + [stats(metric_rows[key], row) for key, row in case['metrics'].items()])
+        report.extend(['', '峰数和片段计数来自结果包 `peak_qc.tsv`。落峰比例为落峰片段数除以有效片段总数。'])
+        widths = [f'{metric_rows[key]} {width:,.1f} bp' for key, width in case['peak_widths'].items() if width is not None]
+        if widths:
+            report.extend(['', '从峰 BED 读取的平均峰宽为' + '，'.join(widths) + '。'])
+    else:
+        report.append('候选峰与落峰统计待交付或核对。')
+    if case.get('rerun'):
+        rerun = case['rerun']
+        report.extend(['', '## 重算前后', '', f'{rerun["source_label"]}，关联任务 `{rerun["source_run_id"]}`。', '', *header,
+                       stats(f'重算前 q={rerun["before"]["qvalue"]:g}', rerun['before']),
+                       stats(f'重算后 q={rerun["after"]["qvalue"]:g}', rerun['after']), '',
+                       '目标信号和 IgG 背景的取舍待结合代表位点复核。'])
+    if case['view'] or case['images']:
+        tracks = len(case['view']['tracks']) if case['view'] else 0
+        report.extend(['', '## 轨道与热图', '', f'工作台已读取 {tracks} 条轨道和 {len(case["images"])} 张基因起点信号热图。'])
+    report.extend(['', '## 下游产物', '', '| 产物 | 状态 |', '| --- | --- |'])
+    for item in downstream:
+        status = (f'已读入 {item["count"]:,} 行' if item['status'] == 'ready' else
+                  '待修正' if item['status'] == 'invalid' else '待交付')
+        report.append(f'| {item["label"]} | {status} |')
+    if case['issues']:
+        report.extend(['', '## 文件缺项与核对事项', '', *[f'- {issue}' for issue in case['issues']]])
+    report.extend(['', '## 复核范围', '', '这份报告汇总已登记的计算产物。组间差异与实验判断以真实分组结果和生信复核为准。', ''])
+    return '\n'.join(report)
+
+
+def project_report(package_id, design, samples, target_reports):
+    def count(number):
+        return '—' if number is None else f'{number:,}'
+
+    report = [
+        f'# CUT&Tag 项目报告 {package_id}', '',
+        f'目标样本 {design["targets"]} 个，IgG 对照 {design["controls"]} 个。',
+        f'已登记 {design["conditions"]} 个实验条件；同时有条件及生物学重复编号的目标样本 {design["targets_with_group_and_replicate"]} 个。', '',
+        '## 样本与质控', '',
+        '| 样本 | 角色 | 可用入口 | 清理前读段 | 清理后读段 | 清理后 Q30 | 宿主片段 | 外标片段 |',
+        '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |',
+    ]
+    for sample in samples:
+        metrics = sample['fastp'] or {}
+        q30 = f'{metrics["clean_q30"]:.2%}' if metrics else '—'
+        label = '目标' if sample['role'] == 'target' else 'IgG'
+        report.append(f'| {sample["sample_id"]} | {label} | {sample["source"] or "待交付"} | {count(metrics.get("raw_reads"))} | '
+                      f'{count(metrics.get("clean_reads"))} | {q30} | {count(sample["host_fragments"])} | {count(sample["spikein_fragments"])} |')
+    heatmaps = [(sample['sample_id'], sample['tss']) for sample in samples if sample['tss']]
+    if heatmaps:
+        report.extend(['', '## 热图矩阵', '', '| 样本 | 基因起点区间数 | 上游 / 下游（bp） | 分箱（bp） |', '| --- | ---: | ---: | ---: |'])
+        report.extend(f'| {sid} | {count(row["regions"])} | {row["upstream_bp"]:,} / {row["downstream_bp"]:,} | {row["bin_bp"]:,} |'
+                      for sid, row in heatmaps)
+    issues = [(sample['sample_id'], item) for sample in samples for item in sample['issues']]
+    if issues:
+        report.extend(['', '## 输入核对事项', '', *[f'- {sid} {issue}' for sid, issue in issues]])
+    for sample_id, report_text in target_reports:
+        result = report_text.splitlines()
+        report.extend(['', f'## {sample_id}', *['#' + line if line.startswith('## ') else line for line in result[1:]]])
+    report.append('')
+    return '\n'.join(report)

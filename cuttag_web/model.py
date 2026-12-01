@@ -133,15 +133,15 @@ missing_information 只能填写 experiment_context 中对下一步确有必要�
 QC_REVIEW_QUESTIONS = {'target_expectation', 'biological_replicates', 'spikein_design', 'matched_igg'}
 
 CHAT_PRIVATE_TEXT = re.compile(
-    r'(?i)(?:https?://|file://|(?:[a-z]:|\~)[/\\]|(?<!\w)/[a-z_][\w./-]*|'
-    r'\b[\w.-]+\.(?:fastq|fq|bam|sam|cram|bed|bw|bigwig|fasta|fa|pdf|pptx|xlsx)(?:\.gz)?\b|'
-    r'\bchr\s*(?:\d{1,2}|x|y|mt?)\s*[:：]\s*\d|'
-    r'\b\d[\d,]{4,}\s*[-–:：]\s*\d[\d,]{4,}\b|'
-    r'\b[acgtnu]{16,}\b|\bsk-[a-z0-9_-]{12,}\b|(?m:^\s*>))')
+    r'(?i)(?:https?://|file://|(?:[a-z]:|~)[/\\]|(?<![a-z0-9_])/[a-z_][\w./-]*|'
+    r'(?:outputs|data|private|support|scratch)[/\\]|'
+    r'[\w.-]+\.(?:fastq|fq|bam|sam|cram|bed|bw|bigwig|fasta|fa|pdf|pptx|xlsx|csv|tsv|json|log)(?:\.gz)?\b|'
+    r'(?<![a-z0-9_])chr\s*(?:\d{1,2}|x|y|mt?)(?:\s*[:：]\s*|\s+)\d|'
+    r'(?<![a-z0-9_])(?:[acgtnu]{16,}|sk-[a-z0-9_-]{12,}|run-[0-9a-f]{12})(?![a-z0-9_])|(?m:^\s*>))')
 
 SAMPLE_CHAT_SYSTEM = """你是 CUT&Tag 分析助手。当前只处理已选样本。evidence 是这个样本已验证且获准使用的统计，history 是本次对话的参考，question 是用户的问题。用中文短句直接回答，说明依据和证据不足之处。
 FRiP 是落在对应峰区间内的双端片段比例。峰数或 FRiP 单项变化不能用于判定实验合格或证明新版更好。要结合目标信号与背景。不同来源 BAM 的轨道不能直接用来判断标准化优劣。不要推断未提供的靶点、分组、重复或实验事实。
-禁止输出命令、文件路径、基因组坐标或要求调用其他工具。只有程序实际返回的结果才算已执行。输出一个 JSON 对象，字段只有 reply（简短中文答复）及 proposal（允许的动作对象，没有动作就填 null）。"""
+禁止输出命令、文件路径、基因组坐标或要求调用其他工具。区分已有分析产物、此前实际执行的重跑和本次建议。普通问答可以直接写中文。要给程序一条可执行建议时，才返回只含 reply（简短中文答复）及 proposal（动作对象）的完整 JSON。"""
 
 PRESET_QUESTIONS = {
     'normalization': (
@@ -249,11 +249,13 @@ def clean_chat_text(value, limit, local_labels, other_labels, secret="", *, omit
         raise ModelError(f"请输入 1 至 {limit} 字的对话文字。")
     text = value.strip()
     if any(label.casefold() in text.casefold() for label in other_labels):
+        if omit_private:
+            return "此前回复已省略其他样本信息。"
         raise ModelError("这次对话只针对已选样本。请从要询问的样本打开对话。")
-    for label, replacement in local_labels.items():
-        text = re.sub(re.escape(label), replacement, text, flags=re.IGNORECASE)
     if secret and secret in text:
         raise ModelError("这条消息包含本地凭据。请只描述要判断的问题。")
+    for label, replacement in local_labels.items():
+        text = re.sub(re.escape(label), replacement, text, flags=re.IGNORECASE)
     if CHAT_PRIVATE_TEXT.search(text):
         if omit_private:
             return "此前回复已省略本地信息。"
@@ -261,13 +263,37 @@ def clean_chat_text(value, limit, local_labels, other_labels, secret="", *, omit
     return text
 
 
-def parse_model_object(text):
+def model_final_text(text):
     text = text.strip()
-    # The provider may wrap the final object in Markdown or prefix a reasoning block.
-    # Only the final JSON is parsed; action and parameter validation still follows.
     text = re.sub(r"\A<think>.*?</think>\s*", "", text, count=1, flags=re.DOTALL | re.IGNORECASE)
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-    return json.loads(fence.group(1) if fence else text)
+    return fence.group(1) if fence else text
+
+
+def parse_model_object(text):
+    return json.loads(model_final_text(text))
+
+
+def parse_chat_reply(text):
+    text = model_final_text(text).strip()
+    if re.search(r"</?think\b", text, flags=re.IGNORECASE):
+        raise ModelReplyError("Agent 暂未给出完整答复。")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        # A readable answer can survive damaged action JSON. Never recover the action.
+        reply = re.match(r'\{\s*"reply"\s*:\s*', text)
+        if reply:
+            try:
+                value, _ = json.JSONDecoder().raw_decode(text[reply.end():])
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(value, str):
+                    return value
+        if text and not text.startswith(("{", "[", '"')) and "```" not in text:
+            return text
+        raise ModelReplyError("Agent 暂未返回可显示的答复。") from None
 
 
 class ModelClient:
@@ -314,7 +340,15 @@ class ModelClient:
     def pair_review_allowed(self, *, config=None):
         return self._review_allowed(PAIR_TARGET, 'paired_qc_authorization.json', pair_review.SCHEMA, pair_review.AUTH_GROUPS, config)
 
-    def _review_allowed(self, sample_id, filename, schema, groups, config):
+    def result_package_review_allowed(self, package_id, sample_id, control_id, *, config=None):
+        if not control_id:
+            return False
+        return self._review_allowed(
+            sample_id, 'result_package_review_authorization.json', pair_review.SCHEMA, pair_review.AUTH_GROUPS, config,
+            bindings={'package_id': package_id, 'control_id': control_id},
+        )
+
+    def _review_allowed(self, sample_id, filename, schema, groups, config, *, bindings=None):
         if config is None:
             config = read_config(self.root)
         scope_file = self.root / '.local' / filename
@@ -327,6 +361,7 @@ class ModelClient:
             and scope.get('schema') == schema
             and scope.get('source') == 'explicit_user_reply'
             and isinstance(scope.get('sample_ids'), list) and sample_id in scope['sample_ids']
+            and all(scope.get(key) == value for key, value in (bindings or {}).items())
             and isinstance(scope.get('allowed'), list)
             and all(isinstance(group, str) for group in scope['allowed'])
             and set(scope['allowed']) == groups
@@ -339,7 +374,7 @@ class ModelClient:
         return self._request_qc(payload, sample_id, QC_REVIEW_SYSTEM,
                                 lambda value: validate_qc_decision(value, payload), on_request)
 
-    def review_pair(self, payload, on_request=None, *, adaptive=False):
+    def review_pair(self, payload, on_request=None, *, adaptive=False, result_package=None):
         pair_review.validate_payload(payload, adaptive)
         config = read_config(self.root)
         prompt = pair_review.review_prompt(payload, adaptive)
@@ -351,8 +386,10 @@ class ModelClient:
                 raise ModelReplyError(str(exc)) from None
 
         def request(system):
-            if not self.pair_review_allowed(config=config):
-                raise ModelError('配对样本摘要的外部模型使用范围待确认')
+            allowed = (self.result_package_review_allowed(*result_package, config=config) if result_package else
+                       self.pair_review_allowed(config=config))
+            if not allowed:
+                raise ModelError('配对摘要的外部模型使用范围待确认')
             return self._request(payload, system, validate, on_request, max_tokens=3600, config=config)
 
         try:
@@ -373,17 +410,21 @@ class ModelClient:
         question = clean_chat_text(question, 500, local_labels, other_labels, secret)
         context = [
             {"question": clean_chat_text(turn["question"], 500, local_labels, other_labels, secret),
-             "reply": clean_chat_text(turn["reply"], 800, local_labels, (), secret, omit_private=True)}
+             "reply": clean_chat_text(turn["reply"], 800, local_labels, other_labels, secret, omit_private=True)}
             for turn in history
         ]
         if paired:
             pair_review.validate_payload(evidence, adaptive=True)
             plan_basis = {**evidence, "comparison": {key: value for key, value in evidence["comparison"].items() if key != "rerun"}}
             outbound = evidence
-            actions = ("本样本有匹配 IgG。仅当用户请你提出可执行的找峰调整且证据支持时，可以建议从原 q=0.01 "
+            actions = ("本样本有匹配 IgG。baseline 是无 IgG 候选峰，comparison 是带 IgG 的原结果。"
+                       "igv_screen 的 target_higher 和 igg_higher 分别指相应轨道均值达到另一条轨道的两倍。"
+                       "仅当用户请你提出可执行的找峰调整且证据支持时，可以建议从原 q=0.01 "
                        "改为 0.005 或 0.02。proposal 必须是 tune_igg_qvalue 对象，字段为 action、qvalue、"
-                       "bin_size（null）、assessment、reason、missing_information（可用 []）及 evidence_used（至少含 comparison）。"
-                       "说明预期收益和背景代价。重跑需要用户确认。若有 comparison.rerun，它是同一基线已经得到的结果。")
+                       "bin_size（null）、assessment、reason、missing_information 及 evidence_used（至少含 \"comparison\"）。"
+                       "说明预期收益和背景代价。重跑需要用户确认。comparison.rerun 是同一基线已经得到的重跑结果。"
+                       "如果用户在问替代方案，只在明确要求复现时才建议重新执行已完成的相同 q 值。")
+            pending = pair_review.pending_fields(plan_basis)
         else:
             validate_qc_payload(evidence)
             core = evidence["core"]
@@ -392,31 +433,49 @@ class ModelClient:
             actions = ("根据 experiment_context.matched_igg 回答对照情况。unavailable 表示已确认无匹配 IgG。"
                        "当用户请你实际比较时，可以用 compare_peak_sets 比较现有窄峰和宽峰，或用 compare_resolution "
                        "对现有局部轨道按 50 或 100 bp 聚合。proposal 字段为 action、bin_size（窄峰宽峰比较填 null）、"
-                       "assessment、reason、missing_information（可用 []）、evidence_used。引用对应的 narrow_peaks 与 broad_peaks，"
-                       "或 bw_statistics。只读比较保留原轨道和峰表。")
-        if not allow_actions:
-            actions = "evidence.comparison 已包含本次实际比较。解释这些数值和局限，proposal 填 null。"
+                       "assessment、reason、missing_information、evidence_used。引用对应的 narrow_peaks 与 broad_peaks，"
+                       "或 bw_statistics。只读比较保留原轨道和峰表。已有峰和轨道本身不代表复核时又跑了一遍。")
+            pending = {key for key in QC_REVIEW_QUESTIONS if evidence["qc"]["experiment_context"].get(key) in ("unknown", "unconfirmed")}
+        read_only = "用简短中文解释已提供的证据、实际结果和局限。只写文字答复。"
+        instructions = actions + (
+            "\nproposal.missing_information 只填尚未确认的英文原字段名。没有就填 []。"
+            "中文的不确定之处写在 reply。可用字段：" + json.dumps(sorted(pending), ensure_ascii=False)
+        ) if allow_actions else read_only
 
-        def validate(value):
-            if (not isinstance(value, dict) or set(value) != {"reply", "proposal"}
-                    or not isinstance(value["reply"], str) or not 1 <= len(value["reply"].strip()) <= 1600):
-                raise ModelReplyError("Agent 回复格式无效。")
-            proposal = value["proposal"]
+        def validate(value, actionable=allow_actions):
+            record = value if isinstance(value, dict) else {"reply": value}
+            reply = record.get("reply", record.get("answer"))
+            if not isinstance(reply, str) or not 1 <= len(reply.strip()) <= 1600:
+                raise ModelReplyError("Agent 暂未返回可显示的答复。")
+            result = {"reply": reply.strip(), "proposal": None}
+            proposal = record.get("proposal")
             if proposal is None:
-                return value
-            if not allow_actions or not isinstance(proposal, dict):
-                raise ModelReplyError("这次对话没有可执行的调整。")
-            if paired and proposal.get("action") == "tune_igg_qvalue":
-                accepted = pair_review.validate_decision(proposal, plan_basis, adaptive=True)
-            elif not paired and proposal.get("action") in ("compare_peak_sets", "compare_resolution"):
-                accepted = validate_qc_decision(proposal, evidence)
-            else:
-                raise ModelReplyError("Agent 提出了当前样本不支持的操作。")
-            return {**value, "proposal": accepted}
+                return result
+            try:
+                if not actionable or set(record) != {"reply", "proposal"} or not isinstance(proposal, dict):
+                    raise ValueError("只接受完整的动作对象")
+                if paired and proposal.get("action") == "tune_igg_qvalue":
+                    keys = proposal.get("evidence_used")
+                    if isinstance(keys, list):
+                        proposal = {**proposal, "evidence_used": pair_review.resolve_igv_evidence(keys, evidence)}
+                    result["proposal"] = pair_review.validate_decision(proposal, plan_basis, adaptive=True)
+                elif not paired and proposal.get("action") in ("compare_peak_sets", "compare_resolution"):
+                    result["proposal"] = validate_qc_decision(proposal, evidence)
+                else:
+                    raise ValueError("当前样本不支持该动作")
+            except (ValueError, KeyError, TypeError):
+                if actionable:
+                    result["notice"] = "这项调整先作为文字建议，执行需要有效的参数和证据。"
+            return result
 
         summary = {"data_source": evidence["data_source"], "evidence": outbound, "history": context, "question": question}
-        return self._request(summary, SAMPLE_CHAT_SYSTEM + "\n" + actions, validate, on_request,
-                             max_tokens=3200, config=config)
+        try:
+            return self._request(summary, SAMPLE_CHAT_SYSTEM + "\n" + instructions, validate, on_request,
+                                 max_tokens=3200, config=config, parse_reply=parse_chat_reply)
+        except ModelReplyError:
+            return self._request(summary, SAMPLE_CHAT_SYSTEM + "\n" + read_only,
+                                 lambda value: validate(value, actionable=False), on_request,
+                                 max_tokens=4000, config=config, parse_reply=parse_chat_reply)
 
     def review_public_h9(self, payload, on_request=None):
         from .h9_review import SYSTEM, validate_decision as validate_h9_decision, validate_payload
@@ -442,7 +501,7 @@ class ModelClient:
             raise ModelError('完整质控证据的外部模型使用范围待确认')
         return self._request(payload, prompt, validate, on_request, max_tokens=3600, config=config)
 
-    def _request(self, summary, system, validate, on_request, *, max_tokens=1400, config=None):
+    def _request(self, summary, system, validate, on_request, *, max_tokens=1400, config=None, parse_reply=parse_model_object):
         if config is None:
             config = read_config(self.root)
         base = config.get("CUTTAG_LLM_BASE_URL", "").rstrip("/")
@@ -476,7 +535,7 @@ class ModelClient:
             text = choice["message"]["content"]
             if not isinstance(text, str):
                 raise ModelReplyError("模型没有返回可解析的文字建议")
-            decision = validate(parse_model_object(text.replace(key, "[已隐藏]")))
+            decision = validate(parse_reply(text.replace(key, "[已隐藏]")))
             # Persist only the public decision and usage; never headers or raw responses.
             return {"model": model, "decision": decision, "usage": {k: envelope.get("usage", {}).get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}}
         except urllib.error.HTTPError as exc:

@@ -1,0 +1,3 @@
+sample_id	role	control_id	reference	spikein_addition_stage	spikein_dose_pg	spikein_cells_per_dose	notes
+synthetic-target	target	synthetic-igg	demo-ref	after_fragmentation	1	200000	合成演示
+synthetic-igg	igg	NA	demo-ref	after_fragmentation	1	200000	合成演示

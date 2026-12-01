@@ -1,5 +1,7 @@
 """Local API checks with synthetic reports; never change the development sample."""
+from contextlib import redirect_stderr
 import http.client
+import io
 import json
 import tempfile
 import threading
@@ -7,7 +9,9 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
+from cuttag_web import server as web_server
 from cuttag_web.server import PROJECT_ROOT, Workbench, handler_for
 
 
@@ -82,6 +86,18 @@ class WorkbenchTest(unittest.TestCase):
         self.assertTrue(json.loads(body)["model_key_configured"])
         self.assertNotIn(b"synthetic-secret", body)
         self.assertFalse(json.loads(body)["model_requests_sent"])
+
+    def test_startup_on_occupied_port_leaves_running_workbench_alone(self):
+        port = self.server.server_port
+        stderr = io.StringIO()
+        with patch("sys.argv", ["app.py", "--port", str(port)]), \
+                patch.object(web_server, "Workbench") as restore, redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                web_server.main()
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn(f"端口 {port} 已占用", stderr.getvalue())
+        restore.assert_not_called()
+        self.assertEqual(self.request("/api/runs")[0], 200)
 
     def test_private_files_are_not_web_assets(self):
         for path in ("/.env", "/data/private/example/qc/fastp.json", "/../AGENTS.md", "/%2e%2e/.env"):

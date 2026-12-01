@@ -1,0 +1,5 @@
+sample_id	peak_set_id	peak_count	overlapping_fragments	total_fragments	frip
+synthetic-target	demo-baseline	3	160	1000	0.16
+synthetic-igg	demo-baseline	3	54	600	0.09
+synthetic-target	demo-with-igg	2	120	1000	0.12
+synthetic-igg	demo-with-igg	2	21	600	0.035

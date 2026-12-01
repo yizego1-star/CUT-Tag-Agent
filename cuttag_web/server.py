@@ -1,6 +1,7 @@
 import argparse
 import copy
 import csv
+import errno
 import json
 import re
 import shutil
@@ -19,11 +20,16 @@ from tools.run_cuttag_preset import review_source, run_preset
 from tools.spikein_track import cancel_tracks
 
 from .coverage import ARTIFACTS, DockerCoverageRunner
+from .calculation_handoff import handoff_note, peak_metrics as handoff_metrics, requested_change
+from .downstream_results import DownstreamResults, project_report, result_report
+from .package_intake import PackageIntake
 from . import hospital_pair_review as pair_review
 from .hospital_pair import CONTROL as PAIR_CONTROL, TARGET as PAIR_TARGET, HospitalPair
 from .model import ModelClient, validate_qc_payload
 from .agent import drive_agent
 from .pipeline import PipelineRunner, MIMES as PIPELINE_ARTIFACTS, STAGES as PIPELINE_STAGES, sha256
+from .qc_evidence import SCHEMA as QC_SCHEMA
+from .result_packages import IDENTIFIER as PACKAGE_IDENTIFIER, ResultPackage, install_demo_package, package_ids
 from .track_review import compare_evidence, make_qc_evidence, review_adaptive_pair, review_baseline, review_evidence
 
 CONTAINER_MODES = ("coverage", "agent", "pipeline")
@@ -206,6 +212,85 @@ class Workbench:
         sample = self.hospital_pair.sample()
         sample["pair"]["external_model_allowed"] = self.model.pair_review_allowed()
         return sample
+
+    def result_package_case(self, package, sample_id):
+        case = package.inspect(sample_id)
+        case['model_allowed'] = bool(case['summary'] and self.model.result_package_review_allowed(
+            package.id, sample_id, case['control_id']))
+        if case.get('rerun'):
+            try:
+                self.link_package_rerun(package.id, case)
+            except ValueError as exc:
+                case['issues'].append(f'重算结果：{exc}')
+                case['rerun'] = None
+                case['view']['tracks'] = [track for track in case['view']['tracks'] if track['name'] != '重算候选峰']
+        return case
+
+    def link_package_rerun(self, package_id, case):
+        rerun = case['rerun']
+        item = self.get_run(rerun['source_run_id'])
+        request = requested_change(item)
+        if ((case['sample_id'], case['control_id']) != (PAIR_TARGET, PAIR_CONTROL)
+                or case['reference'] != 'hg38' or rerun['before'] != request['before']
+                or rerun['after']['qvalue'] != request['qvalue']):
+            raise ValueError('样本、原峰统计或新阈值与确认的任务不一致')
+        returned = item.get('calculation_return')
+        if item.get('status') == 'awaiting_external_results' and item.get('calculation_handoff'):
+            rerun.update(source_label='待登记计算回传', can_record=True)
+        elif returned:
+            if returned['package_id'] != package_id or returned['after'] != rerun['after']:
+                raise ValueError('此任务已登记另一份回传结果')
+            rerun.update(source_label='已登记计算回传', can_record=False)
+        else:
+            saved = item.get('track_review', {}).get('rerun')
+            if (not item.get('paired_rerun_accepted') or not saved
+                    or rerun['after'] != {'qvalue': saved['qvalue'], **handoff_metrics(saved)}):
+                raise ValueError('缺少可核对的人工确认和重算记录')
+            rerun.update(source_label='已核对的历史真实重算', can_record=False)
+
+    def record_calculation_return(self, package_id, sample_id):
+        case = self.result_package_case(ResultPackage(self.root, package_id), sample_id)
+        rerun = case.get('rerun')
+        if not rerun:
+            raise ValueError('当前结果包没有与交接任务相符的重算结果')
+        run_id = rerun['source_run_id']
+        receipt = {'package_id': package_id, 'sample_id': sample_id, 'after': rerun['after']}
+        with self.lock:
+            item = copy.deepcopy(self.runs.get(run_id, {}))
+            if item.get('calculation_return') == receipt:
+                return self.get_run(run_id)
+            if item.get('status') != 'awaiting_external_results' or not rerun['can_record']:
+                raise ValueError('该任务当前没有待登记的计算回传')
+            message = '已核对回传的峰和落峰统计，可以查看重算前后。'
+            at = now()
+            item.update(status='external_results_received', updated_at=at, message=message, calculation_return=receipt)
+            item['track_review']['status'] = item['status']
+            item['events'].append({'at': at, 'message': message})
+            self.save(item)
+            self.runs[run_id] = item
+        return self.get_run(run_id)
+
+    def create_result_package_review(self, package_id, sample_id):
+        package = ResultPackage(self.root, package_id)
+        case = self.result_package_case(package, sample_id)
+        if not case['summary']:
+            raise ValueError(case['review_issue'])
+        if not case['model_allowed']:
+            raise ValueError('当前配对结果可在本地核对，外部模型使用范围尚未登记')
+        if not self.model.status()['model_connected']:
+            raise ValueError('请先完成模型连接检查')
+        with self.lock:
+            if any(run.get('mode') in REAL_MODES and run['status'] in ('queued', 'running') for run in self.runs.values()):
+                raise ValueError('请等待当前任务结束后再复核')
+            run_id, at = 'run-' + uuid.uuid4().hex[:12], now()
+            item = {'id': run_id, 'mode': 'review', 'name': '导入结果 · 配对质控复核', 'sample_id': sample_id,
+                    'result_package': package.id, 'status': 'queued', 'actual_model_requests': 0,
+                    'created_at': at, 'updated_at': at, 'message': '已核对本地结果包，正在准备模型复核。', 'events': []}
+            self.save(item)
+            self.runs[run_id] = item
+        threading.Thread(target=self.drive_track_review, args=(run_id, None, None),
+                         kwargs={'package_case': case}, daemon=True).start()
+        return self.get_run(run_id)
 
     def setup(self):
         env = {}
@@ -409,7 +494,7 @@ class Workbench:
         if "defer_rerun" in payload:
             raise ValueError("延后重跑只用于配对自动调参")
         if payload.get("sample_id") == PAIR_TARGET and mode != "review":
-            raise ValueError("这对样本支持复核已有结果，请选择质控复核")
+            raise ValueError("这对院内样本支持复核已有结果，请选择质控复核")
         if mode == "preset":
             return self.create_preset_run(payload)
         if mode not in ("demo", "coverage", "agent", "pipeline", "review") or set(payload) & {"preset", "review_id"}:
@@ -572,8 +657,8 @@ class Workbench:
         runs = [run for run in self.list_runs() if run["sample_id"] == sample_id]
         if sample_id == PAIR_TARGET:
             current = pair_review.adaptive_payload(self.hospital_pair.sample()["pair"])
-            chosen = reference or next((run for run in runs if run.get("track_review", {}).get("rerun")), {})
-            review = chosen.get("track_review", {})
+            chosen = reference or next((run for run in runs if (run.get("track_review") or {}).get("rerun")), {})
+            review = chosen.get("track_review") or {}
             saved = review.get("evidence") or {}
             basis = saved if "comparison" in saved else current
             evidence = basis
@@ -598,8 +683,8 @@ class Workbench:
         candidates = ([reference] if reference else []) + runs
         for run in candidates:
             if run.get("baseline_id") == baseline_id or run["id"] == baseline_id:
-                evidence = run.get("track_review", {}).get("evidence", {})
-                if evidence.get("data_source") == "cuttag_qc_evidence_v1":
+                evidence = (run.get("track_review") or {}).get("evidence") or {}
+                if evidence.get("data_source") == QC_SCHEMA:
                     return evidence, baseline_id, True
         evidence, _ = make_qc_evidence(self.pipeline.output_dir(baseline_id), baseline["source"], sample_id,
                                        self.latest_spikein(sample_id))
@@ -625,6 +710,8 @@ class Workbench:
             reference = self.get_run(reference_id)
             if reference.get("sample_id") != sample_id:
                 raise ValueError("运行记录和已选样本不一致。")
+            if reference.get('result_package'):
+                raise ValueError('本次复核的资料和模型依据在结果包记录里')
 
         labels = {sample_id: "当前样本"}
         if sample_id == PAIR_TARGET:
@@ -639,18 +726,21 @@ class Workbench:
                                            allow_actions=allow_actions)
             decision = answer["decision"]
             result = {"sample_id": sample_id, "reply": decision["reply"]}
+            if decision.get("notice"):
+                result["notice"] = decision["notice"]
             proposal = decision["proposal"]
             if proposal is None:
                 return result
             if sample_id == PAIR_TARGET:
                 result["suggested_run"] = self.save_chat_rerun(evidence, answer, reference_id)
                 return result
-            self.artifact(baseline_id, "coverage.cpm.bw")
+            if proposal["action"] == "compare_resolution":
+                self.artifact(baseline_id, "coverage.cpm.bw")
             comparison = compare_evidence(self.pipeline.output_dir(baseline_id), evidence, proposal)
             evaluated = {**evidence, "comparison": comparison}
             validate_qc_payload(evaluated)
             result["comparison"] = {"evidence": evidence, "comparison": comparison}
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, KeyError, subprocess.SubprocessError) as exc:
             raise ValueError("本地质控证据读取或比较未完成。") from exc
         try:
             follow_up = self.model.ask_sample(sample_id, evaluated, question, history, labels, other_samples,
@@ -670,6 +760,7 @@ class Workbench:
         run_id, at = "run-" + uuid.uuid4().hex[:12], now()
         message = "对话中提出一项找峰调整，等待你确认是否重跑。"
         item = {"id": run_id, "name": "对话建议 · 带 IgG 找峰", "mode": "review", "sample_id": PAIR_TARGET,
+                "source": "sample_chat",
                 "chat_reference_id": reference_id, "status": status, "created_at": at, "updated_at": at,
                 "paired_review": True, "paired_adaptive": True, "actual_model_requests": 1, "track_review": review,
                 "message": message, "events": [{"at": at, "message": message}]}
@@ -693,7 +784,7 @@ class Workbench:
             if "baseline_id" in payload:
                 raise ValueError("配对复核使用已登记的全基因组结果")
             if not self.model.pair_review_allowed():
-                raise ValueError("配对样本摘要的外部模型使用范围待确认")
+                raise ValueError("院内配对摘要的外部模型使用范围待确认")
             model = self.model.status()
             if not (model["model_connected"] and model["minimal_summary_allowed"]):
                 raise ValueError("请先确认模型连接和摘要使用范围")
@@ -752,6 +843,24 @@ class Workbench:
     def resume_paired_rerun(self, run_id):
         return self.decide_paired_rerun(run_id, True)
 
+    def confirm_calculation_handoff(self, run_id):
+        with self.lock:
+            item = copy.deepcopy(self.runs.get(run_id, {}))
+            if item.get('calculation_handoff'):
+                return self.get_run(run_id)
+            if item.get('status') != 'awaiting_rerun':
+                raise ValueError('当前任务没有可确认的重算建议')
+            request = requested_change(item)
+            at = now()
+            message = '已确认重算参数。下载计算交接单，等计算同学回传。'
+            item.update(status='awaiting_external_results', updated_at=at, message=message,
+                        calculation_handoff={**request, 'confirmed_at': at})
+            item['track_review']['status'] = item['status']
+            item['events'].append({'at': at, 'message': message})
+            self.save(item)
+            self.runs[run_id] = item
+        return self.get_run(run_id)
+
     def check_paired_rerun_ready(self):
         model = self.model.status()
         if not self.model.pair_review_allowed() or not (model['model_connected'] and model['minimal_summary_allowed']):
@@ -791,7 +900,7 @@ class Workbench:
         threading.Thread(target=self.drive_track_review, args=(run_id, None, None, True), daemon=True).start()
         return self.get_run(run_id)
 
-    def drive_track_review(self, run_id, baseline_id, source, resume=False):
+    def drive_track_review(self, run_id, baseline_id, source, resume=False, *, package_case=None):
         def update(review):
             with self.lock:
                 item = self.runs[run_id]
@@ -802,7 +911,8 @@ class Workbench:
                         message = "已发起新旧找峰结果的模型复评。"
                     elif not item.get("paired_adaptive") and review.get("comparison"):
                         message = "已发起对照结果复评请求。"
-                    if item.get("paired_review") and len(summaries) >= 2 and summaries[-1] == summaries[-2]:
+                    first_chat_reassessment = item.get("source") == "sample_chat" and len(summaries) == 2
+                    if item.get("paired_review") and len(summaries) >= 2 and summaries[-1] == summaries[-2] and not first_chat_reassessment:
                         message = "上一次模型回复未通过检查，已用同一份摘要重试。"
                     item["events"].append({"at": now(), "message": message})
                 if review.get("answer") and not item.get("track_review", {}).get("answer"):
@@ -831,7 +941,14 @@ class Workbench:
             def cancelled():
                 return run_id in self.cancelled
 
-            if item.get("paired_adaptive"):
+            if package_case is not None:
+                scope = (item['result_package'], sample_id, package_case['control_id'])
+                result = review_evidence(pair_review.SCHEMA, lambda: (package_case['summary'], package_case['evidence_sources']),
+                                         lambda: self.model.result_package_review_allowed(*scope), self.model.status,
+                                         lambda payload, sent: self.model.review_pair(payload, sent, result_package=scope),
+                                         lambda _, decision: package_case['comparison'] if decision['action'] == 'compare_igg' else None,
+                                         cancelled, update)
+            elif item.get("paired_adaptive"):
                 pair = self.hospital_pair.sample()["pair"]
                 if resume:
                     if 'igv_screen' not in previous['evidence']['comparison']:
@@ -1303,6 +1420,50 @@ def handler_for(workbench, static_root):
                     return self.send(200, {"status": "ok", **workbench.setup()})
                 if path == "/api/samples":
                     return self.send(200, {"samples": workbench.samples()})
+                if path == '/api/result-packages':
+                    return self.send(200, {'packages': package_ids(workbench.root)})
+                project = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/reports/project', path)
+                if project:
+                    package = ResultPackage(workbench.root, project[1])
+                    intake = PackageIntake(package)
+                    samples = [intake.sample(sample_id) for sample_id, in package.samples]
+
+                    def target_reports():
+                        for row in package.targets():
+                            sample_id = row['sample_id']
+                            case = workbench.result_package_case(package, sample_id)
+                            downstream = DownstreamResults(package, sample_id).inspect()
+                            yield sample_id, result_report(package.id, case, downstream)
+
+                    report = project_report(package.id, intake.design(), samples, target_reports())
+                    return self.send(200, report, 'text/markdown; charset=utf-8', filename=f'{package.id}-project-report.md')
+                table = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/({PACKAGE_IDENTIFIER})/downstream/([a-z_]+)', path)
+                if table:
+                    package_id, sample_id, kind = table.groups()
+                    file, filename = DownstreamResults(ResultPackage(workbench.root, package_id), sample_id).artifact(kind)
+                    return self.send_file(file, 'text/tab-separated-values; charset=utf-8', filename=filename)
+                registered = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})(?:/({PACKAGE_IDENTIFIER})(?:/(igv-view|downstream|report|files/({PACKAGE_IDENTIFIER})))?)?', path)
+                if registered:
+                    package_id, sample_id, action, filename = registered.groups()
+                    package = ResultPackage(workbench.root, package_id)
+                    if filename:
+                        file, mime = package.asset(sample_id, filename)
+                        return self.send_file(file, mime, filename=filename)
+                    if action == 'igv-view':
+                        view = workbench.result_package_case(package, sample_id)['view']
+                        if not view:
+                            raise ValueError('当前结果包没有通过检查的轨道')
+                        return self.send(200, view)
+                    if action in ('downstream', 'report'):
+                        downstream = DownstreamResults(package, sample_id).inspect()
+                        if action == 'downstream':
+                            return self.send(200, {'results': downstream})
+                        report = result_report(package.id, workbench.result_package_case(package, sample_id), downstream)
+                        return self.send(200, report, 'text/markdown; charset=utf-8', filename=f'{package.id}-report.md')
+                    if sample_id:
+                        case = workbench.result_package_case(package, sample_id)
+                        return self.send(200, {**case, 'intake': PackageIntake(package).case(sample_id)})
+                    return self.send(200, {'package_id': package.id, 'targets': package.targets()})
                 if path == f"/api/samples/{PAIR_TARGET}/pair-evidence":
                     sample = workbench.paired_sample()
                     return self.send(200, {"sample_id": sample["id"], **sample["pair"]},
@@ -1322,6 +1483,11 @@ def handler_for(workbench, static_root):
                     return self.send_file(file, mime, filename=paired[1])
                 if path == "/api/runs":
                     return self.send(200, {"runs": workbench.list_runs(), "archived_run_ids": workbench.archived_run_ids()})
+                handoff = re.fullmatch(r'/api/runs/(run-[0-9a-f]{12})/calculation-handoff', path)
+                if handoff:
+                    run_id = handoff[1]
+                    return self.send(200, handoff_note(workbench.get_run(run_id)), 'text/markdown; charset=utf-8',
+                                     filename=f'{run_id}-handoff.md')
                 if path == "/api/igv/hg38.chrom.sizes":
                     reference = workbench.igv_reference_sizes()
                     if not reference.is_file() or reference.resolve() != reference:
@@ -1380,6 +1546,12 @@ def handler_for(workbench, static_root):
                 path = urlsplit(self.path).path
                 if path == "/api/runs":
                     return self.send(201, workbench.create_run(payload))
+                package = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/({PACKAGE_IDENTIFIER})/(review|record-return)', path)
+                if package and payload == {}:
+                    package_id, sample_id, action = package.groups()
+                    if action == 'record-return':
+                        return self.send(200, workbench.record_calculation_return(package_id, sample_id))
+                    return self.send(201, workbench.create_result_package_review(package_id, sample_id))
                 if path == "/api/agent-chat":
                     return self.send(200, workbench.ask_sample_chat(payload))
                 if path == "/api/model/test":
@@ -1392,6 +1564,9 @@ def handler_for(workbench, static_root):
                 match = re.fullmatch(r"/api/runs/(run-[0-9a-f]{12})/resume-paired-rerun", path)
                 if match and payload == {}:
                     return self.send(200, workbench.resume_paired_rerun(match[1]))
+                match = re.fullmatch(r'/api/runs/(run-[0-9a-f]{12})/calculation-handoff', path)
+                if match and payload == {}:
+                    return self.send(200, workbench.confirm_calculation_handoff(match[1]))
                 match = re.fullmatch(r"/api/runs/(run-[0-9a-f]{12})/decide-paired-rerun", path)
                 if match and isinstance(payload, dict) and set(payload) == {"accept"}:
                     return self.send(200, workbench.decide_paired_rerun(match[1], payload["accept"]))
@@ -1411,11 +1586,26 @@ def handler_for(workbench, static_root):
 def main():
     parser = argparse.ArgumentParser(description="本地 CUT&Tag 网页原型")
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--demo", action="store_true", help="安装随附的合成结果包，启动结果导入演示")
     args = parser.parse_args()
-    state = Workbench()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(state, PROJECT_ROOT / "web" / "dist"))
+    # Bind first. Restoring the run history can interrupt unfinished jobs.
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        parser.exit(1, f"端口 {args.port} 已占用。若工作台已启动，请打开 http://127.0.0.1:{args.port}/#workspace。\n")
+    try:
+        if args.demo:
+            install_demo_package(PROJECT_ROOT)
+        state = Workbench()
+        server.RequestHandlerClass = handler_for(state, PROJECT_ROOT / "web" / "dist")
+    except BaseException:
+        server.server_close()
+        raise
     print("CUT&Tag workbench · local preview", flush=True)
-    print("Local: http://127.0.0.1:" + str(server.server_port), flush=True)
+    route = "/#result-packages/synthetic-demo/synthetic-target" if args.demo else "/"
+    print(f"Local: http://127.0.0.1:{server.server_port}{route}", flush=True)
     print("本地工具、模型测试与受限 Agent 闭环。模型状态见接入设置。Ctrl+C 停止。", flush=True)
     try:
         server.serve_forever()

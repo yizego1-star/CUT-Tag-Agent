@@ -12,8 +12,8 @@ const $ = (selector) => document.querySelector(selector);
 const state = { samples: [], runs: [], archivedRunIds: new Set(), setup: {}, selected: null, currentRun: null,
   historyRunId: null, historyRun: null, historyError: "", poll: null, busy: false,
   sampleTab: "results", libraryBaselines: new Map(), stopping: new Set(), deciding: new Set(), archiving: new Set(),
-  showArchived: false, runError: "", pollError: "" };
-const views = { workspace: "分析工作台", samples: "样本库", history: "运行记录", settings: "接入设置" };
+  chats: new Map(), openChat: null, showArchived: false, runError: "", pollError: "", packageLoad: 0 };
+const views = { workspace: "分析工作台", samples: "样本库", history: "运行记录", settings: "接入设置", "result-packages": "导入计算结果" };
 const taskNames = {review:"单样本分析 · Agent", pipeline:"FASTQ 分析与模型复核",
   normalization:"预设 · CPM 与 Spike-in 标准化", igg:"预设 · IgG 对照检查", paired_agent:"配对样本分析 · Agent"};
 const sampleTabs = ["results", "report", "files"];
@@ -24,7 +24,7 @@ const stamp = (value, onlyTime = false) => new Intl.DateTimeFormat("zh-CN", { ti
 const currentSample = () => state.samples.find((item) => item.id === state.selected) || state.samples[0];
 const activeRun = (run) => ["running", "queued"].includes(run?.status);
 const listedRun = (run) => activeRun(run) || !state.archivedRunIds.has(run.id);
-const runLabel = (run) => ({ queued: run.mode === "demo" ? "等待演示" : "等待执行", running: ["review", "agent"].includes(run.mode) ? "Agent 运行中" : run.baseline_ready ? "质控复核中" : run.mode === "demo" ? "演示进行中" : "计算中", awaiting_rerun: "待你确认", completed_agent: "闭环完成", completed_review: run.paired_rerun_accepted === false ? "已保留原结果" : "复核完成", evidence_ready: "证据已整理", completed_pipeline: "基础分析完成", completed_spikein: "轨道已生成", completed_comparison: "两份轨道已生成", blocked_no_matched_igg: "无匹配 IgG，已停止找峰", completed: "计算完成", completed_demo: "演示完成", failed: "任务失败", timed_out: "已超时", cancelled: "已停止", interrupted: "已中断" }[run.status] || "未知状态");
+const runLabel = (run) => ({ queued: run.mode === "demo" ? "等待演示" : "等待执行", running: ["review", "agent"].includes(run.mode) ? "Agent 运行中" : run.baseline_ready ? "质控复核中" : run.mode === "demo" ? "演示进行中" : "计算中", awaiting_rerun: "待你确认", awaiting_external_results: "待计算同学回传", external_results_received: "已登记回传结果", completed_agent: "闭环完成", completed_review: run.paired_rerun_accepted === false ? "已保留原结果" : "复核完成", evidence_ready: "证据已整理", completed_pipeline: "基础分析完成", completed_spikein: "轨道已生成", completed_comparison: "两份轨道已生成", blocked_no_matched_igg: "无匹配 IgG，已停止找峰", completed: "计算完成", completed_demo: "演示完成", failed: "任务失败", timed_out: "已超时", cancelled: "已停止", interrupted: "已中断" }[run.status] || "未知状态");
 const runClass = (run) => activeRun(run) ? "running" : ["failed", "timed_out"].includes(run.status) ? "failed" : run.status === "cancelled" ? "stopped" : run.status === "interrupted" ? "interrupted" : "";
 const scrollToRun = () => $("#current-run-panel").scrollIntoView({ behavior: "instant", block: "nearest" });
 const modelText = (value) => String(value || "").replace(/requested_bin_size/g, "目标窗口").replace(/bin_size/g, "窗口").replace(/reruns_left/g, "剩余重跑次数");
@@ -53,13 +53,15 @@ async function api(path, options = {}) {
 
 function showView(route) {
   const runId = /^history\/(run-[0-9a-f]{12})$/.exec(route)?.[1] || null;
+  const resultPackage = /^result-packages(?:\/([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\/([A-Za-z0-9][A-Za-z0-9_.-]*))?)?$/.exec(route);
   const previousRunId = state.historyRunId;
-  let view = runId ? "history" : route;
+  let view = runId ? "history" : resultPackage ? "result-packages" : route;
   if (!views[view]) view = "workspace";
   document.querySelectorAll(".view").forEach((node) => { node.hidden = node.id !== "view-" + view; });
   document.querySelectorAll(".nav-item").forEach((node) => {
-    node.classList.toggle("active", node.dataset.view === view);
-    if (node.dataset.view === view) node.setAttribute("aria-current", "page");
+    const active = node.dataset.view === (resultPackage ? "samples" : view);
+    node.classList.toggle("active", active);
+    if (active) node.setAttribute("aria-current", "page");
     else node.removeAttribute("aria-current");
   });
   document.title = views[view] + " · CUT&Tag";
@@ -80,6 +82,8 @@ function showView(route) {
   if (runId && runId !== previousRunId) $("#history-back").focus();
   if (view === "samples") renderSamples();
   if (view === "settings") renderSettings();
+  if (resultPackage) loadResultPackage(resultPackage[1], resultPackage[2]);
+  renderChatLauncher();
 }
 
 async function loadHistoryRun(id) {
@@ -90,11 +94,175 @@ async function loadHistoryRun(id) {
     if (state.historyRunId === id) state.historyError = error.message;
   }
   if (state.historyRunId === id) renderRun();
+  renderChatLauncher();
 }
 
 function go(view) {
   if (location.hash === "#" + view) showView(view);
   else location.hash = view;
+}
+
+function resultPackagePath(packageId, sampleId) {
+  return `/api/result-packages/${encodeURIComponent(packageId)}/${encodeURIComponent(sampleId)}`;
+}
+
+function resultPackageRoute(packageId, sampleId) {
+  return `result-packages/${encodeURIComponent(packageId)}/${encodeURIComponent(sampleId)}`;
+}
+
+function renderPackageSources(sources, prefix) {
+  if (!Object.keys(sources || {}).length) return "";
+  return `<details class="log-preview" data-detail="package-sources"><summary>查看数字来源</summary>
+    <ul>${Object.entries(sources).map(([key, rows]) => `<li>${escape(evidenceLabels[key] || key)}
+      <ul>${rows.map(row => `<li><a href="${prefix}/files/${encodeURIComponent(row.table)}" download>${escape(row.table)}</a> 第 ${count(row.line)} 行
+      ${row.values.peak_count == null ? "" : ` · 峰数 ${count(row.values.peak_count)} · 落峰 ${count(row.values.overlapping_fragments)} / ${count(row.values.total_fragments)}`}</li>`).join("")}</ul></li>`).join("")}</ul></details>`;
+}
+
+function renderPackageRerun(rerun, prefix) {
+  if (!rerun) return "";
+  const {before, after, source_run_id: id} = rerun;
+  return `<section class="library-section" aria-labelledby="package-rerun">
+    <div class="library-section-heading"><h3 id="package-rerun">重算前后</h3>
+      <a href="#history/${escape(id)}">查看对应任务</a></div>
+    <p class="field-help">${escape(rerun.source_label)}</p>
+    <div class="table-wrap"><table aria-label="重算前后对照"><thead><tr>
+      <th scope="col">指标</th><th scope="col">重算前</th><th scope="col">重算后</th>
+    </tr></thead><tbody>${[
+      ["找峰阈值 q", before.qvalue, after.qvalue],
+      ["候选峰数", count(before.peak_count), count(after.peak_count)],
+      ["目标落峰比例", percent(before.target.frip), percent(after.target.frip)],
+      ["IgG 落峰比例", percent(before.igg.frip), percent(after.igg.frip)],
+    ].map(([label, a, b]) => `<tr><th scope="row">${label}</th><td>${escape(a)}</td><td>${escape(b)}</td></tr>`).join("")}</tbody></table></div>
+    <p class="field-help">目标信号和 IgG 背景的变化请结合轨道一起看。</p>
+    ${renderPackageSources({rerun: rerun.sources}, prefix)}
+    <div class="run-actions">
+      ${rerun.can_record ? `<button class="button primary" type="button" data-record-return="${escape(prefix)}">登记计算回传</button>` : ""}
+      <a class="button secondary" href="${prefix}/files/rerun.bed" download>下载重算峰</a>
+      <a class="button secondary" href="/api/runs/${encodeURIComponent(id)}/calculation-handoff" download>下载计算交接单</a>
+    </div></section>`;
+}
+
+function renderDownstreamResults(results) {
+  return `<div class="table-wrap"><table aria-label="下游产物交付状态"><thead><tr>
+    <th scope="col">产物</th><th scope="col">检查结果</th><th scope="col">文件</th>
+    </tr></thead><tbody>${results.map(item => `<tr>
+      <th scope="row">${escape(item.label)}</th><td>${item.status === "ready" ? `已读取 ${count(item.count)} 行` :
+        item.status === "invalid" ? `待修正 <span class="table-secondary">${escape(item.message)}</span>` : "待交付"}</td>
+      <td>${item.status === "ready" ? `<a href="${escape(item.url)}" download>下载</a>` : "—"}</td></tr>`).join("")}</tbody></table></div>
+    ${results.filter(item => item.preview?.length).map(item => `<details class="log-preview"><summary>${escape(item.label)}预览（${item.preview.length} 行）</summary>
+      <div class="table-wrap"><table aria-label="${escape(item.label)}预览"><thead><tr>${item.columns.map(key => `<th scope="col">${escape(key)}</th>`).join("")}</tr></thead>
+        <tbody>${item.preview.map(row => `<tr>${row.map(value => `<td>${escape(value)}</td>`).join("")}</tr>`).join("")}</tbody></table></div></details>`).join("")}`;
+}
+
+function renderPackageIntake(intake, qcUrl) {
+  if (!intake) return "";
+  const {design, samples} = intake;
+  const sources = {FASTQ: "FASTQ · 交计算处理", BAM: "BAM · 质控核对", BigWig: "BigWig · 展示"};
+  const inputStates = {ready: "已核对", missing: "待交付", invalid: "待修正"};
+  const issues = samples.flatMap(sample => sample.issues.map(issue => [sample.sample_id, issue]));
+  return `<section class="library-section" aria-labelledby="input-evidence">
+    <h3 id="input-evidence">输入与质控</h3>
+    <p class="field-help">本批次 ${count(design.targets)} 个目标样本、${count(design.controls)} 个 IgG 对照。
+      ${design.conditions ? `样本表登记了 ${count(design.conditions)} 个实验条件，${count(design.targets_with_group_and_replicate)} 个目标样本同时登记了条件和重复编号。` :
+        "目标样本的实验分组和生物学重复待确认。"}</p>
+    <div class="table-wrap"><table aria-label="可用入口与片段数"><thead><tr>
+      <th scope="col">样本</th><th scope="col">入口</th><th scope="col">清理后 Q30</th>
+      <th scope="col">宿主片段</th><th scope="col">外标片段</th></tr></thead><tbody>
+      ${samples.map(sample => `<tr><th scope="row">${sample.role === "target" ? "目标" : "IgG"}
+        <span class="table-secondary">${escape(sample.sample_id)}</span></th>
+        <td>${sources[sample.source] || "待交付"}</td><td>${percent(sample.fastp?.clean_q30)}</td>
+        <td>${count(sample.host_fragments)}</td><td>${count(sample.spikein_fragments)}</td></tr>`).join("")}
+    </tbody></table></div>
+    <details class="log-preview"><summary>查看入口文件和清理前后统计</summary>
+      <div class="table-wrap"><table aria-label="入口文件与读段统计"><thead><tr>
+        <th scope="col">样本</th><th scope="col">FASTQ</th><th scope="col">BAM/BAI</th>
+        <th scope="col">BigWig</th><th scope="col">fastp 读段数</th></tr></thead><tbody>
+        ${samples.map(sample => `<tr><th scope="row">${escape(sample.sample_id)}</th>
+          ${["fastq","bam","bigwig"].map(key => `<td>${inputStates[sample.states[key]]}</td>`).join("")}
+          <td>${sample.fastp ? `${count(sample.fastp.raw_reads)} → ${count(sample.fastp.clean_reads)}` : "—"}</td></tr>`).join("")}
+      </tbody></table></div>
+      ${issues.length ? `<ul>${issues.map(([id, issue]) => `<li>${escape(id)} ${escape(issue)}</li>`).join("")}</ul>` : ""}
+      ${qcUrl ? `<a href="${escape(qcUrl)}" download>下载登记统计原表</a>` : ""}
+    </details></section>`;
+}
+
+function renderResultPackage(result, packageId) {
+  const prefix = resultPackagePath(packageId, result.sample_id);
+  const frame = `/igv-view.html?package=${encodeURIComponent(packageId)}&amp;sample=${encodeURIComponent(result.sample_id)}`;
+  const modelReady = result.model_allowed && state.setup.model_connected && state.setup.minimal_summary_allowed;
+  const reason = result.review_issue || (!result.model_allowed ? "可核对本地摘要。当前配对结果的外部模型使用范围尚未登记。" :
+    !modelReady ? "请先在接入设置检查模型连接。" : "使用本次导入的统计复核。可比较两套已有峰。");
+  const metrics = Object.entries(result.metrics);
+  const settings = (result.intake?.samples || []).map(sample => sample.tss);
+  const matrix = settings[0];
+  const showMatrix = matrix && settings.every(row => row && Object.keys(matrix).every(key => row[key] === matrix[key]));
+  return `<section class="library-section">
+    <div class="sample-heading"><h2>${escape(result.sample_id)}</h2>
+      ${packageId === "synthetic-demo" ? '<p>本页使用合成数据演示结果核对。</p>' : ""}
+      <p>参考 ${escape(result.reference)}${result.control_id ? ` · 匹配 IgG ${escape(result.control_id)}` : " · 样本表无匹配 IgG"}</p></div>
+    ${result.issues.length ? `<details class="log-preview"><summary>需要补齐或核对的文件（${result.issues.length} 项）</summary>
+      <ul>${result.issues.map(issue => `<li>${escape(issue)}</li>`).join("")}</ul></details>` : '<p class="field-help">登记文件已通过本次检查。</p>'}
+    ${metrics.length ? `<div class="table-wrap"><table aria-label="已校验的峰数和落峰比例"><thead><tr>
+      <th scope="col">峰集</th><th scope="col">候选峰数</th><th scope="col">平均峰宽（bp）</th><th scope="col">目标落峰比例</th><th scope="col">IgG 落峰比例</th></tr></thead><tbody>
+      ${metrics.map(([key, row]) => `<tr><th scope="row">${key === "baseline" ? "无 IgG 找峰" : "带 IgG 找峰"}</th>
+      <td>${count(row.peak_count)}</td><td>${result.peak_widths?.[key]?.toFixed(1) ?? "—"}</td>
+      <td>${percent(row.target.frip)}</td><td>${percent(row.igg?.frip)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+  </section>
+  ${renderPackageIntake(result.intake, result.tables["qc.tsv"])}
+  ${renderPackageRerun(result.rerun, prefix)}
+  ${result.view ? `<section class="library-section" aria-labelledby="package-tracks"><div class="library-section-heading">
+    <h3 id="package-tracks">轨道与候选峰</h3><a class="button secondary" href="${frame}" target="_blank" rel="noopener">宽屏查看</a></div>
+    <div class="igv-view-area"><iframe class="igv-comparison" loading="lazy" src="${frame}" title="结果包的 IGV 轨道"></iframe></div></section>` : ""}
+  ${Object.keys(result.images).length ? `<section class="library-section"><h3>基因起点附近的信号热图</h3>
+    ${showMatrix ? `<p class="field-help">每份矩阵包含 ${count(matrix.regions)} 个区间，读取基因起点上游 ${count(matrix.upstream_bp)} bp、下游 ${count(matrix.downstream_bp)} bp，分箱 ${count(matrix.bin_bp)} bp。</p>` : ""}
+    <div class="package-heatmaps">${Object.entries(result.images).map(([name, url]) => {
+      const label = name === "target-tss.png" ? "目标热图" : "IgG 热图";
+      return `<figure><img class="result-plot" src="${escape(url)}" loading="lazy" alt="${label}">
+        <figcaption>${label}</figcaption></figure>`;
+    }).join("")}</div></section>` : ""}
+  <section class="library-section" aria-labelledby="package-downstream">
+    <div class="library-section-heading"><h3 id="package-downstream">下游结果</h3>
+      <div class="run-actions">
+        <a class="button secondary" href="${prefix}/report" download>下载样本报告</a>
+        <a class="button secondary" href="/api/result-packages/${encodeURIComponent(packageId)}/reports/project" download>下载项目报告</a>
+      </div></div>
+    <button class="button secondary" type="button" data-package-downstream="${escape(prefix)}" aria-controls="package-downstream-results">查看下游结果</button>
+    <div id="package-downstream-results" aria-live="polite"></div>
+  </section>
+  <section class="library-section"><h3>模型复核</h3><p class="field-help" id="package-review-note">${escape(reason)}</p>
+    ${result.summary ? `<details class="log-preview"><summary>查看拟发送的统计摘要</summary><pre>${escape(JSON.stringify(result.summary, null, 2))}</pre></details>` : ""}
+    ${renderPackageSources(result.evidence_sources, prefix)}
+    ${modelReady ? `<button class="button primary" type="button" data-package-review="${escape(prefix)}" aria-describedby="package-review-note">开始模型复核</button>` : ""}
+  </section>`;
+}
+
+async function loadResultPackage(packageId, sampleId) {
+  const request = ++state.packageLoad;
+  const content = $("#result-package-content"), status = $("#result-package-status");
+  content.innerHTML = "";
+  status.textContent = "正在检查本地结果包…";
+  try {
+    const {packages} = await api("/api/result-packages");
+    if (request !== state.packageLoad) return;
+    if (!packages.length) {
+      status.textContent = "还没有结果包。放好文件夹后点击「检查结果包」。";
+      return;
+    }
+    const chosen = packageId || packages[0];
+    content.innerHTML = `<div class="field"><label for="result-package-select">结果包</label><select id="result-package-select">
+      ${packages.map(id => `<option value="${escape(id)}" ${id === chosen ? "selected" : ""}>${escape(id)}</option>`).join("")}</select></div>`;
+    const {targets} = await api(`/api/result-packages/${encodeURIComponent(chosen)}`);
+    if (request !== state.packageLoad) return;
+    const selected = sampleId || targets[0].sample_id;
+    if (targets.length > 1) content.insertAdjacentHTML("beforeend", `<div class="field"><label for="result-package-target">目标样本</label>
+      <select id="result-package-target" data-package="${escape(chosen)}">${targets.map(row => `<option value="${escape(row.sample_id)}" ${row.sample_id === selected ? "selected" : ""}>${escape(row.sample_id)}</option>`).join("")}</select></div>`);
+    const result = await api(resultPackagePath(chosen, selected));
+    if (request !== state.packageLoad) return;
+    status.textContent = "已读取结果包。";
+    content.insertAdjacentHTML("beforeend", renderResultPackage(result, chosen));
+  } catch (error) {
+    if (request === state.packageLoad) status.textContent = error.message;
+  }
 }
 
 function renderStartButton() {
@@ -112,12 +280,13 @@ function renderStartButton() {
     (modelReady() ? "启动 Agent" : "查看本地质控证据") : (modelReady() ? "开始分析并复核" : "开始分析");
 }
 
-function modelAuthorized() {
-  const sample = currentSample();
+function modelAuthorized(sample = currentSample()) {
   return sample?.pair ? sample.pair.external_model_allowed : state.setup.qc_review_sample_ids?.includes(sample?.id);
 }
 
-function modelReady() { return state.setup.model_connected && state.setup.minimal_summary_allowed && modelAuthorized(); }
+function modelReady(sample = currentSample()) {
+  return state.setup.model_connected && state.setup.minimal_summary_allowed && modelAuthorized(sample);
+}
 
 function presetReview(mode) {
   return state.runs.find(run => {
@@ -213,7 +382,7 @@ function coverageChart(result, title = "本次区域覆盖轨道") {
 const evidenceLabels = {sequencing_qc:"测序与清理", pair_filter:"双端过滤", bam_counts:"BAM 比对统计", fragment_qc:"片段与重复",
   bw_statistics:"BigWig 局部信号", global_track:"BigWig 全基因组统计", narrow_peaks:"窄峰与 FRiP", broad_peaks:"宽峰与 FRiP",
   tss_profile:"TSS 平均信号", spikein:"Spike-in", experiment_context:"实验背景与对照", comparison:"本次比较",
-  baseline:"无 IgG 候选峰与落峰比例", settings:"分析参数", igv_screen:"被筛掉的峰与 IGV 探索统计"};
+  baseline:"无 IgG 候选峰与落峰比例", settings:"分析参数", igv_screen:"被筛掉的峰与 IGV 探索统计", rerun:"重算候选峰与落峰比例"};
 const contextLabels = {matched_igg:"匹配 IgG 的情况", target_expectation:"实验靶点与预期富集位点",
   biological_replicates:"生物学重复与分组", spikein_design:"Spike-in 实验设计", target_antibody:"确切修饰与抗体",
   control_design:"实验对照设计", igv_review:"人工 IGV 复核", spikein_quantitation:"Spike-in 定量可比性"};
@@ -252,7 +421,7 @@ function renderReviewEvidence(review, open) {
   </section>`;
 }
 
-function renderModelTrace(run, open = []) {
+function renderModelTrace(run, open = [], includeEvidence = true) {
   const entry = (title, d, effect, summary, key, context) => {
     const size = summary?.parameters?.bin_size, stat = summary?.bw_statistics, bam = summary?.bam_counts;
     const hasUpstream = bam?.pre_filter_primary_segments > 0 && bam?.pre_filter_primary_mapped_segments != null;
@@ -288,7 +457,8 @@ function renderModelTrace(run, open = []) {
     const d = r.answer?.decision;
     if (!d) return `<section class="agent-decision"><h4>${escape(title)}</h4><p>${escape(r.error || (r.status === "reviewing" ?
       "尚未收到模型建议。" : r.status === "evidence_ready" ? "完整质控摘要待确认使用范围，暂无本次模型决定。" : "未取得可执行的模型建议，未调整。"))}</p></section>`;
-    const effect = run.paired_adaptive ? d.action === "tune_igg_qvalue" ? (r.rerun ? "已生成新的 BED 和落峰统计。" :
+    const effect = run.paired_adaptive ? d.action === "tune_igg_qvalue" ? (run.calculation_return ? "已核对回传的候选峰和落峰统计。" :
+      run.calculation_handoff ? "已确认参数，等待计算同学回传。" : r.rerun ? "已生成新的 BED 和落峰统计。" :
       r.error ? "重跑未生成经过校验的结果。" : r.rerun_started ? "正在执行找峰和落峰统计。" :
       run.paired_rerun_accepted === false ? "已选择保留原结果。" : run.paired_rerun_accepted ? "已接受建议，等待工具开始。" : "等待你确认是否重跑。") :
       "采用已有结果，本轮无需重跑。" : r.comparison ? comparisonEffect(r.comparison) : d.action.startsWith("compare_") ?
@@ -298,13 +468,13 @@ function renderModelTrace(run, open = []) {
   if (review) {
     rows += trackEntry(review, review.status === "failed" && !review.answer ? "复核失败原因" : "下一步怎么做", "current-track-review");
     if (review.reassessment?.decision) rows += entry(run.paired_adaptive ? "重跑后 · 模型复评" : "比较后 · 模型复评",
-      review.reassessment.decision, "复评完成，新旧产物均已保存。", null, "qc-reassessment", review.evidence?.qc?.experiment_context || review.evidence?.experiment_context);
+      review.reassessment.decision, run.result_package ? "已复评结果包里已有的两套峰。" : "复评完成，新旧产物均已保存。", null, "qc-reassessment", review.evidence?.qc?.experiment_context || review.evidence?.experiment_context);
     else if (review.answer && review.error) rows += `<p class="inline-error">${escape(review.error)}</p>`;
   }
   if (!rows) rows = `<p class="field-help">${(run.mode === "agent" || run.mode === "review" || run.model_review_requested) && activeRun(run) ? "尚未收到模型建议。" : run.actual_model_requests ? "有模型请求，但没有可执行的建议。" : "本次运行未调用模型，没有模型调整。"}</p>`;
   rows += later.map((r, i) => trackEntry(r, `事后复核 · ${stamp(r.at)}`, `review-${i}`)).join("");
   return `<section class="model-trace agent-decisions" aria-label="模型决策记录"><h3>模型决策记录</h3>${rows}</section>
-    ${review?.evidence ? renderReviewEvidence(review, open) : ""}`;
+    ${includeEvidence && review?.evidence ? renderReviewEvidence(review, open) : ""}`;
 }
 
 function comparisonEffect(comparison) {
@@ -439,11 +609,11 @@ function pairResults(sample) {
   const peaks = [["baseline", "无 IgG 基线"], ["with-igg", "使用 IgG"]].map(([key, label]) =>
     `<tr><th scope="row">${label}</th><td class="numeric">${count(pair.peak_counts[key])}</td><td class="numeric">${percent(pair.fragment_overlap.target[key].fraction)}</td><td class="numeric">${percent(pair.fragment_overlap.igg[key].fraction)}</td><td>${file(`${key}.peaks.bed`, "下载 BED")}</td></tr>`).join("");
   const tracks = [["target", "目标样本"], ["igg", "IgG 对照"]].map(([role, label]) =>
-    `<li><strong>${label}</strong><div class="library-files">${file(`${role}-cpm.bw`, "CPM BigWig（IGV）")}${file(`${role}-tss-profile.png`, "TSS 曲线")}${file(`${role}-tss-heatmap.png`, "TSS 热图")}${file(`${role}-spikein.bw`, "历史 Spike-in BigWig")}</div></li>`).join("");
+    `<li><strong>${label}</strong><div class="library-files">${file(`${role}-cpm.bw`, "CPM BigWig（IGV）")}${file(`${role}-tss-profile.png`, "TSS 曲线")}${file(`${role}-tss-heatmap.png`, "TSS 热图")}${file(`${role}-spikein.bw`, "院方历史 Spike-in BigWig")}</div></li>`).join("");
   return `${pending ? pairAdviceLink(pending) : ""}<section class="library-section" aria-labelledby="pair-peaks-heading">
     <div class="library-section-heading"><h3 id="pair-peaks-heading">候选峰对比</h3>
       ${comparison ? `<a class="button secondary" href="#history/${escape(comparison.id)}">查看最近一次重跑对比</a>` : ""}</div>
-    <p class="field-help">基于已过滤 BAM 的本地全基因组计算 · ${escape(pair.peak_settings.execution)} · q = ${escape(pair.peak_settings.qvalue)}</p>
+    <p class="field-help">基于院方过滤 BAM 的本地全基因组计算 · ${escape(pair.peak_settings.execution)} · q = ${escape(pair.peak_settings.qvalue)}</p>
     <div class="table-wrap"><table class="library-peaks"><thead><tr><th scope="col">方案</th><th scope="col" class="numeric">候选峰数</th><th scope="col" class="numeric">目标 FRiP</th><th scope="col" class="numeric">IgG FRiP</th><th scope="col">文件</th></tr></thead><tbody>${peaks}</tbody></table></div>
     <p class="source-note">FRiP 是落在该套候选峰上的片段比例。两套峰的范围不同，峰数和 FRiP 要结合 IGV 峰形判断。这轮试算尚未过滤 blacklist。</p>
   </section><section class="library-section library-spikein" aria-labelledby="pair-tracks-heading">
@@ -462,7 +632,7 @@ function pairEvidence(sample) {
     <p class="field-help">实验端补充于 ${escape(spikein.report_date)}。${spikein.actual_cell_counts == null ? "每份样本的实际投入细胞数待确认。" : ""}</p>
     <dl class="library-metrics"><div><dt>目标历史过滤后 Spike-in 片段</dt><dd>${count(spikein.historical_fragments.target)}</dd></div>
       <div><dt>IgG 历史过滤后 Spike-in 片段</dt><dd>${count(spikein.historical_fragments.igg)}</dd></div></dl>
-    ${spikein.quantitative_review_pending ? '<p class="source-note">需核对计数口径和实际投入量，再判断能否用于定量标准化。</p>' : ""}
+    ${spikein.quantitative_review_pending ? '<p class="source-note">两份历史计数相差约 100 倍，待核对计数口径和实际投入量后再判断能否用于定量标准化。</p>' : ""}
   </section>${windows.length ? `<section class="library-section" aria-labelledby="pair-igv-heading"><h3 id="pair-igv-heading">IGV 复核窗口</h3>
     <p class="field-help">hg38 坐标。表里是与窗口重叠的候选峰数量，供人工检查峰形和背景。</p>
     <div class="table-wrap"><table><thead><tr><th scope="col">区域</th><th scope="col">IGV 坐标</th><th scope="col" class="numeric">无 IgG</th><th scope="col" class="numeric">使用 IgG</th></tr></thead><tbody>${windows.map(window =>
@@ -596,7 +766,7 @@ function renderPipeline(run, content) {
     ${run.error ? `<p class="inline-error" role="alert">${escape(run.error)}</p>` : ""}
     ${state.pollError ? `<p class="inline-error" role="alert">${escape(state.pollError)}</p>` : ""}
     ${renderModelTrace(run, open)}
-    ${summary ? `<p class="source-note">本次真实计算。候选峰计算未使用 IgG 对照；靶点和实验设计待确认，文件检查通过不代表实验合格。</p>
+    ${summary ? `<p class="source-note">本次真实计算。Peak 为无匹配 IgG 的候选结果；靶点和实验设计待确认，文件检查通过不代表实验合格。</p>
       <div class="table-wrap"><table class="pipeline-metrics"><thead><tr><th>本次统计</th><th>结果</th></tr></thead><tbody>
       ${reportMetrics.raw_reads != null ? `<tr><td>清理前 / 保留读段</td><td>${count(reportMetrics.raw_reads)} / ${count(reportMetrics.retained_reads)}</td></tr><tr><td>清理前 Q30</td><td>${percent(reportMetrics.raw_q30_rate)}</td></tr><tr><td>主比对率（清理后${run.source === "resume" ? "，原 FASTQ 任务" : ""}）</td><td>${percent(reportMetrics.primary_mapping_rate)}</td></tr>` : ""}
       <tr><td>配对片段</td><td>${count(qc.fragments)}</td></tr>
@@ -629,7 +799,7 @@ function renderSpikein(run, content) {
       <div><dt>Spike-in 片段</dt><dd>${count(run.spikein_fragments)}</dd></div>
       <div><dt>缩放系数</dt><dd>${count(run.scale_numerator)} ÷ ${count(run.spikein_fragments)} = ${Number(run.scale_factor).toFixed(6)}</dd></div>
       <div><dt>轨道</dt><dd>hg38 全基因组 · ${escape(run.result?.bin_size)} bp · 仅 Spike-in 缩放</dd></div></dl>
-      <p class="source-note">使用与 spike-in 配套的历史人源 BAM 重新生成轨道。本次轨道计算未执行有 IgG 对照的找峰。</p>`}
+      <p class="source-note">使用与 spike-in 配套的历史人源 BAM 重新生成轨道。当前样本无匹配 IgG；未做有对照的找峰。</p>`}
     ${renderModelTrace(run)}
     <div class="run-actions">${run.status === "completed_spikein" ? `<a class="button secondary" href="${base}/artifacts/coverage.spikein.bw" download>下载 BigWig</a>
       <a class="button secondary" href="${base}/artifacts/report.md" download>下载结果说明</a>` : ""}
@@ -642,13 +812,23 @@ function reviewActionCard(run) {
   const q = review?.answer?.decision?.qvalue;
   const busy = state.deciding.has(run.id);
   const disabled = busy ? "disabled" : "";
+  if (run.calculation_handoff) {
+    const receipt = run.calculation_return;
+    return `<section class="decision-callout"><h3>${receipt ? "已登记计算回传" : "待计算同学回传"}</h3>
+      <p class="decision-parameter">MACS3 找峰 · q 从 0.01 调到 ${escape(run.calculation_handoff.qvalue)}</p>
+      <div class="run-actions">
+        <a class="button secondary" href="/api/runs/${encodeURIComponent(run.id)}/calculation-handoff" download>下载计算交接单</a>
+        <a class="button secondary" href="#${receipt ? resultPackageRoute(receipt.package_id, receipt.sample_id) : "result-packages"}">
+          ${receipt ? "查看重算前后" : "导入计算结果"}</a>
+      </div></section>`;
+  }
   if (run.status === "awaiting_rerun") {
     return `<section class="decision-callout" aria-labelledby="rerun-choice-${id}">
       <h3 id="rerun-choice-${id}">待你确认 · 重跑带 IgG 的找峰</h3>
       <p class="decision-parameter">MACS3 找峰 · q 从 0.01 调到 ${escape(q)}</p>
-      <p>接受后，在同一条任务里查看新结果和模型复评。</p>
+      <p>确认后下载交接单。计算同学回传结果后，可在工作台查看前后对比。</p>
       <div class="run-actions" aria-busy="${busy}">
-        <button class="button primary" data-decide-rerun="${id}" data-accept="true" ${disabled}>接受建议并重跑</button>
+        <button class="button primary" data-confirm-handoff="${id}" ${disabled}>确认并生成交接单</button>
         <button class="button secondary" data-decide-rerun="${id}" data-accept="false" ${disabled}>保留原结果</button>
       </div></section>`;
   }
@@ -699,7 +879,7 @@ function renderRerunComparison(run) {
 
   return `<section class="rerun-comparison" aria-labelledby="rerun-comparison-${id}">
     <div class="rerun-comparison-heading"><h3 id="rerun-comparison-${id}">重跑前后对比</h3>
-      ${canReplay ? `<button class="button secondary" data-replay-rerun="${id}" ${state.deciding.has(run.id) ? "disabled" : ""}>用上次参数重跑</button>` : ""}</div>
+      ${canReplay ? `<button class="button secondary" data-replay-rerun="${id}" ${state.deciding.has(run.id) ? "disabled" : ""}>本地验证重跑</button>` : ""}</div>
     <div class="table-wrap"><table class="rerun-metrics"><thead><tr><th scope="col">指标</th>
       <th scope="col">重跑前 <small>q = ${escape(beforeQ ?? "—")}</small></th>
       <th scope="col">重跑后 <small>q = ${escape(after.qvalue)}</small></th><th scope="col">变化</th></tr></thead><tbody>${rows}</tbody></table></div>
@@ -712,10 +892,11 @@ function renderRerunComparison(run) {
 
 function renderIgvTracks(runId, description, showViewer = true) {
   const id = encodeURIComponent(runId);
-  return `<div class="rerun-visuals-heading"><h3>IGV 轨道对照</h3>
-    <a class="button secondary" href="/api/runs/${id}/igv-session" download>下载 IGV Desktop 会话</a></div>
+  return `<div class="rerun-visuals-heading"><h3>IGV 轨道对照</h3><div class="section-actions">
+    ${showViewer ? `<a class="button secondary" href="/igv-view.html?run=${id}" target="_blank" rel="noopener">宽屏查看</a>` : ""}
+    <a class="button secondary" href="/api/runs/${id}/igv-session" download>下载 IGV Desktop 会话</a></div></div>
     ${showViewer ? `<p class="field-help">${escape(description)}</p>
-      <iframe class="igv-comparison" src="/igv-view.html?run=${id}" title="IGV 基因组轨道对照" loading="lazy"></iframe>` : ""}`;
+      <div class="igv-view-area"><iframe class="igv-comparison" src="/igv-view.html?run=${id}" title="IGV 基因组轨道对照" loading="lazy"></iframe></div>` : ""}`;
 }
 
 function renderRerunImages(run, open) {
@@ -734,7 +915,7 @@ function renderRerunImages(run, open) {
     <details class="original-qc-images" data-detail="pair-original-images" ${open.includes("pair-original-images") ? "open" : ""}>
       <summary>原始质控图</summary><p class="field-help">两轮使用同一对轨道。这些是原有的 TSS 热图。</p>
       <div class="original-qc-grid">${originalImages.map(([name, label]) => `<figure><figcaption>${label}</figcaption>
-        <a href="${original}/${name}" download><img src="${original}/${name}" alt="${label}" loading="lazy"></a></figure>`).join("")}</div></details>
+        <img class="qc-plot" src="${original}/${name}" alt="${label}" loading="lazy"></figure>`).join("")}</div></details>
   </section>`;
 }
 
@@ -785,7 +966,7 @@ function renderPairedTrackReview(run, content, open) {
     const rows = [["无 IgG", original], ["使用 IgG", before]];
     result = `<div class="table-wrap"><table class="library-peaks"><thead><tr><th>方案</th><th>候选峰数</th><th>目标落峰比例</th><th>IgG 落峰比例</th></tr></thead>
       <tbody>${rows.map(([label,row])=>`<tr><th scope="row">${label}</th><td>${count(row.peak_count)}</td><td>${percent(row.target.frip)}</td><td>${percent(row.igg.frip)}</td></tr>`).join("")}</tbody></table></div>`;
-  } else if (decision && !activeRun(run) && run.status !== "awaiting_rerun" && run.status !== "failed") {
+  } else if (decision && !run.calculation_handoff && !activeRun(run) && run.status !== "awaiting_rerun" && run.status !== "failed") {
     result = `<p>${decision.action === "request_evidence" ? "本次复核的证据已保存。" : "本次使用已有找峰结果。"}</p>`;
   }
   if (afterReview) {
@@ -805,7 +986,8 @@ function renderPairedTrackReview(run, content, open) {
         <p>${escape(modelText(decision.reason))}</p>
         ${evidence.length ? `<ul class="decision-evidence">${evidence.map(key=>`<li>${escape(evidenceLabels[key] || key)}</li>`).join("")}</ul>` : ""}
         ${screen ? `<p class="field-help">自动统计覆盖 ${count(screen.removed.total)} 个原先筛掉的区间，其中 ${count(screen.removed.target_higher)} 个目标信号偏强，${count(screen.removed.igg_higher)} 个 IgG 信号偏强。</p>` : ""}
-        ${run.reused_plan_id ? `<p><a href="#history/${escape(run.reused_plan_id)}">查看沿用的建议</a></p>` : ""}` :
+        ${run.reused_plan_id ? `<p><a href="#history/${escape(run.reused_plan_id)}">查看沿用的建议</a></p>` : ""}
+        ${run.chat_reference_id ? `<p><a href="#history/${escape(run.chat_reference_id)}">查看对话引用的运行</a></p>` : ""}` :
         `<p>${escape(review?.error || "正在准备证据与模型判断。")}</p>`),
       confirmation ? reviewStep("人工决定", confirmation) : "",
       result ? reviewStep(review?.rerun ? "接受后的结果" : "分析结果", result) : "",
@@ -896,6 +1078,14 @@ function renderTrackReview(run, content) {
   if (sameRun && viewKey && content.dataset.igvViewKey === viewKey) return;
   content.dataset.igvViewKey = viewKey;
   const open = sameRun ? Array.from(content.querySelectorAll("details[open]")).map(node => node.dataset.detail) : [];
+  if (run.result_package) {
+    const path = `${encodeURIComponent(run.result_package)}/${encodeURIComponent(run.sample_id)}`;
+    return renderReviewLayout(run, content, {
+      open, progress: "", sections: [renderModelTrace(run, open, false)],
+      baselineButton: `<a class="button secondary" href="#result-packages/${path}">查看来源结果包</a>`,
+      extra: renderPackageSources(run.track_review?.evidence_sources, `/api/result-packages/${path}`),
+    });
+  }
   if (run.paired_review) renderPairedTrackReview(run, content, open);
   else renderSingleTrackReview(run, content, open);
 }
@@ -932,7 +1122,10 @@ function renderRun() {
   const label = $(inHistory ? "#history-run-label" : "#current-run-label");
   renderStartButton();
   if (inHistory) $("#history-run-status").textContent = state.historyError || (run ? "" : "正在读取运行详情…");
-  else $("#run-empty").hidden = !!run;
+  else {
+    $("#run-empty").hidden = !!run;
+    $("#widen-results").hidden = !run;
+  }
   content.hidden = !run;
   label.textContent = run ? runLabel(run) : "";
   label.className = "status " + (run ? runClass(run) : "");
@@ -1048,6 +1241,107 @@ function openPairTab(tab) {
   setSampleTab(tab, true);
 }
 
+function chatSample() {
+  if (location.hash.startsWith("#result-packages") || state.historyRun?.result_package) return null;
+  if (!state.historyRunId) return currentSample();
+  return state.samples.find(sample => sample.id === state.historyRun?.sample_id);
+}
+
+function renderChatLauncher() {
+  $("#agent-chat-launcher").disabled = !chatSample();
+}
+
+function updateChatSend() {
+  const chat = state.openChat;
+  $("#agent-chat-send").disabled = !chat || !!chat.pending || !chat.draft.trim() || !modelReady(chat.sample);
+}
+
+function renderAgentChat() {
+  const chat = state.openChat, log = $("#agent-chat-log");
+  const userMessage = question => `<div class="agent-chat-message user"><strong>你</strong><p>${escape(question)}</p></div>`;
+  log.innerHTML = chat.turns.map(turn => `${userMessage(turn.question)}<div class="agent-chat-message">
+    <strong>Agent</strong><p>${escape(turn.reply)}</p>
+    ${turn.comparison ? renderSingleComparison(turn.comparison) : ""}
+    ${turn.notice ? `<p class="field-help">${escape(turn.notice)}</p>` : ""}
+    ${turn.suggestion ? `<button class="button secondary" type="button" data-chat-suggestion="${escape(turn.suggestion.id)}">查看调参建议 · q = ${escape(turn.suggestion.qvalue)}</button>` : ""}
+  </div>`).join("") + (chat.pending ? userMessage(chat.pending) + '<p class="field-help">Agent 正在查看这份样本…</p>' :
+    chat.turns.length ? "" : '<p class="field-help">可以问这份样本的结果、请 Agent 做比较，或判断是否需要调整。</p>');
+  log.scrollTop = log.scrollHeight;
+  $("#agent-chat-question").disabled = !!chat.pending;
+  $("#agent-chat-status").textContent = chat.error || (modelReady(chat.sample) ? "" : "当前样本的模型接入待确认。");
+  updateChatSend();
+}
+
+function openAgentChat() {
+  const sample = chatSample();
+  if (!sample) return;
+  const reference = state.historyRunId ? state.historyRun : null;
+  const key = `${sample.id}:${reference?.id || ""}`;
+  if (!state.chats.has(key)) state.chats.set(key, {sample, reference, turns: [], draft: "", pending: "", error: ""});
+  const chat = state.chats.get(key);
+  state.openChat = chat;
+  $("#agent-chat-scope").textContent = `针对样本 ${sample.label}`;
+  $("#agent-chat-source").textContent = reference ? `参考记录 · ${reference.name}` : "使用该样本已有的质控结果。";
+  $("#agent-chat-question").value = chat.draft;
+  renderAgentChat();
+  $("#agent-chat").showModal();
+  $("#agent-chat-question").focus();
+  $("#agent-chat-log").scrollTop = $("#agent-chat-log").scrollHeight;
+}
+
+$("#agent-chat-launcher").addEventListener("click", openAgentChat);
+$("#agent-chat-close").addEventListener("click", () => $("#agent-chat").close());
+$("#agent-chat-question").addEventListener("input", event => {
+  state.openChat.draft = event.target.value;
+  updateChatSend();
+});
+$("#agent-chat-log").addEventListener("click", event => {
+  const suggestion = event.target.closest("[data-chat-suggestion]");
+  if (!suggestion) return;
+  $("#agent-chat").close();
+  go(`history/${suggestion.dataset.chatSuggestion}`);
+});
+$("#agent-chat-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const chat = state.openChat;
+  if ($("#agent-chat-send").disabled || !chat || chat.pending) return;
+  const question = chat.draft.trim();
+  const history = chat.turns.slice(-2).map(turn => ({
+    question: turn.question, reply: Array.from(turn.reply).slice(0, 800).join(""),
+  }));
+  chat.pending = question;
+  chat.error = "";
+  chat.draft = $("#agent-chat-question").value = "";
+  renderAgentChat();
+  try {
+    const reply = await api("/api/agent-chat", {method: "POST", body: JSON.stringify({
+      sample_id: chat.sample.id, run_id: chat.reference?.id ?? null, question, history,
+    })});
+    if (reply.sample_id !== chat.sample.id) throw new Error("答复的样本与当前对话不一致。");
+    const run = reply.suggested_run;
+    const turn = {question, reply: reply.reply, comparison: reply.comparison, notice: reply.notice};
+    if (run) {
+      if (run.sample_id !== chat.sample.id || !/^run-[0-9a-f]{12}$/.test(run.id)) throw new Error("建议的样本与当前对话不一致。");
+      turn.suggestion = {id: run.id, qvalue: run.track_review.answer.decision.qvalue};
+      state.runs = [run, ...state.runs.filter(item => item.id !== run.id)];
+      renderExistingResults();
+      renderHistory();
+      if (location.hash === "#samples") renderSamples();
+    }
+    chat.turns.push(turn);
+  } catch (error) {
+    chat.error = error.message;
+    chat.draft = question;
+  } finally {
+    chat.pending = "";
+    if ($("#agent-chat").open && state.openChat === chat) {
+      $("#agent-chat-question").value = chat.draft;
+      renderAgentChat();
+      $("#agent-chat-question").focus({preventScroll: true});
+    }
+  }
+});
+
 $("#sample-select").addEventListener("change", (event) => selectSample(event.target.value));
 $("#run-mode").addEventListener("change", renderMode);
 $("#analysis-options").addEventListener("toggle", renderMode);
@@ -1096,6 +1390,53 @@ $("#task-form").addEventListener("submit", async (event) => {
 document.addEventListener("click", async (event) => {
   const navigation = event.target.closest("[data-view], [data-go]");
   if (navigation) return go(navigation.dataset.view || navigation.dataset.go);
+  if (event.target.closest("#refresh-result-packages")) return showView(location.hash.slice(1));
+  const downstream = event.target.closest("[data-package-downstream]");
+  if (downstream) {
+    const content = document.getElementById(downstream.getAttribute("aria-controls"));
+    downstream.disabled = true;
+    content.textContent = "正在检查下游产物…";
+    try {
+      const {results} = await api(`${downstream.dataset.packageDownstream}/downstream`);
+      content.innerHTML = renderDownstreamResults(results);
+      downstream.textContent = "刷新下游结果";
+    } catch (error) {
+      content.textContent = error.message;
+    } finally {
+      downstream.disabled = false;
+    }
+    return;
+  }
+  const recordReturn = event.target.closest("[data-record-return]");
+  if (recordReturn) {
+    recordReturn.disabled = true;
+    try {
+      const run = await api(`${recordReturn.dataset.recordReturn}/record-return`, {method:"POST", body:"{}"});
+      state.runs = [run, ...state.runs.filter(item => item.id !== run.id)];
+      if (state.currentRun?.id === run.id) state.currentRun = run;
+      if (recordReturn.isConnected && location.hash.startsWith("#result-packages")) go(`history/${run.id}`);
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      recordReturn.disabled = false;
+    }
+    return;
+  }
+  const packageReview = event.target.closest("[data-package-review]");
+  if (packageReview) {
+    packageReview.disabled = true;
+    try {
+      const run = await api(`${packageReview.dataset.packageReview}/review`, {method: "POST", body: "{}"});
+      state.runs = [run, ...state.runs.filter(item => item.id !== run.id)];
+      go(`history/${run.id}`);
+      schedulePoll();
+    } catch (error) {
+      $("#package-review-note").textContent = error.message;
+    } finally {
+      packageReview.disabled = false;
+    }
+    return;
+  }
   if (event.target.closest("#history-back")) {
     if (history.state?.cuttagRunParent) history.back();
     else go("history");
@@ -1150,19 +1491,20 @@ document.addEventListener("click", async (event) => {
     renderMode();
     return go("workspace");
   }
-  const choice = event.target.closest("[data-decide-rerun], [data-replay-rerun]");
+  const choice = event.target.closest("[data-decide-rerun], [data-replay-rerun], [data-confirm-handoff]");
   if (choice) {
     const replay = !!choice.dataset.replayRerun;
-    const id = choice.dataset.replayRerun || choice.dataset.decideRerun;
+    const handoff = !!choice.dataset.confirmHandoff;
+    const id = choice.dataset.replayRerun || choice.dataset.confirmHandoff || choice.dataset.decideRerun;
     if (state.deciding.has(id)) return;
     state.deciding.add(id);
     state.runError = "";
     let showProgress = false;
     renderRun();
     try {
-      const action = replay ? "replay-paired-rerun" : "decide-paired-rerun";
+      const action = replay ? "replay-paired-rerun" : handoff ? "calculation-handoff" : "decide-paired-rerun";
       const updated = await api(`/api/runs/${encodeURIComponent(id)}/${action}`,
-        {method:"POST", body:JSON.stringify(replay ? {} : {accept:choice.dataset.accept === "true"})});
+        {method:"POST", body:JSON.stringify(replay || handoff ? {} : {accept:choice.dataset.accept === "true"})});
       if (replay) {
         state.runs = [updated, ...state.runs.filter(run => run.id !== updated.id)];
         state.currentRun = updated;
@@ -1252,6 +1594,12 @@ document.addEventListener("click", async (event) => {
   }
 });
 
+$("#result-package-content").addEventListener("change", event => {
+  const {id, value, dataset} = event.target;
+  if (id === "result-package-select") go(`result-packages/${encodeURIComponent(value)}`);
+  if (id === "result-package-target") go(`result-packages/${encodeURIComponent(dataset.package)}/${encodeURIComponent(value)}`);
+});
+
 document.addEventListener("keydown", (event) => {
   if (!event.target.matches("[data-sample-tab]") || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
   event.preventDefault();
@@ -1261,6 +1609,235 @@ document.addEventListener("keydown", (event) => {
   setSampleTab(tab, true);
 });
 
-window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
+const viewableResults = ".table-wrap, .fragment-chart, .track-comparison-image, img.library-plot, img.result-plot, img.qc-plot";
+const resultViewer = $("#result-viewer");
+const viewerBody = $("#result-viewer-body");
+const viewerDownload = $("#result-viewer-download");
+const viewerTools = Array.from(resultViewer.querySelectorAll(".result-viewer-tools button"));
+let inspection = null;
+let viewerDrag = null;
+
+function addResultInspectors(root) {
+  if (!(root instanceof Element)) return;
+  const panels = Array.from(root.querySelectorAll(viewableResults));
+  if (root.matches(viewableResults)) panels.unshift(root);
+  for (const panel of panels) {
+    if (panel.closest(".inspectable")) continue;
+    const content = panel.matches("img") ? panel : panel.querySelector("table, img, svg");
+    if (!content) continue;
+    const isTable = content.matches("table");
+    const title = content.caption?.textContent || panel.closest("figure")?.querySelector("figcaption")?.textContent ||
+      panel.closest("details")?.querySelector(":scope > summary")?.textContent ||
+      panel.closest("section")?.querySelector("h2, h3")?.textContent || (isTable ? "数据表" : "结果图");
+    const wrapper = document.createElement("div");
+    wrapper.className = "inspectable";
+    const toolbar = document.createElement("div");
+    toolbar.className = "inspect-tools";
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "text-button";
+    trigger.textContent = isTable ? "放大表格" : "放大查看";
+    trigger.setAttribute("aria-label", `${trigger.textContent} · ${title}`);
+    trigger.setAttribute("aria-haspopup", "dialog");
+    trigger.addEventListener("click", () => openResultViewer(content, title, trigger));
+    toolbar.append(trigger);
+    panel.before(wrapper);
+    wrapper.append(toolbar, panel);
+    if (!isTable) content.addEventListener("click", () => openResultViewer(content, title, trigger));
+  }
+}
+
+function viewerFit() {
+  const { width, height } = inspection;
+  return Math.min(4, Math.max(.01, Math.min((viewerBody.clientWidth - 26) / width, (viewerBody.clientHeight - 26) / height)));
+}
+
+function updateResultScale(value, fit = false) {
+  const view = inspection;
+  if (!view || (view.isFigure && !view.width)) return;
+  const oldWidth = viewerBody.scrollWidth, oldHeight = viewerBody.scrollHeight;
+  const centerX = (viewerBody.scrollLeft + viewerBody.clientWidth / 2) / oldWidth;
+  const centerY = (viewerBody.scrollTop + viewerBody.clientHeight / 2) / oldHeight;
+  view.fitting = fit;
+  const minimum = view.isFigure ? Math.min(.1, viewerFit()) : .75;
+  const maximum = view.isFigure ? 4 : 2;
+  view.scale = fit && view.isFigure ? viewerFit() : Math.max(minimum, Math.min(maximum, value));
+  if (view.isFigure) {
+    view.content.style.width = `${view.width * view.scale}px`;
+    view.content.style.height = `${view.height * view.scale}px`;
+    viewerBody.classList.toggle("has-pan", viewerBody.scrollWidth > viewerBody.clientWidth || viewerBody.scrollHeight > viewerBody.clientHeight);
+  } else {
+    view.content.style.setProperty("--viewer-scale", view.scale);
+  }
+  viewerBody.scrollLeft = fit ? 0 : centerX * viewerBody.scrollWidth - viewerBody.clientWidth / 2;
+  viewerBody.scrollTop = fit ? 0 : centerY * viewerBody.scrollHeight - viewerBody.clientHeight / 2;
+  $("#result-viewer-scale").textContent = `${Math.round(view.scale * 100)}%`;
+  resultViewer.querySelector('[data-viewer-action="out"]').disabled = view.scale <= minimum;
+  resultViewer.querySelector('[data-viewer-action="in"]').disabled = view.scale >= maximum;
+}
+
+function openResultViewer(original, title, trigger) {
+  if (resultViewer.open) return;
+  const isImage = original.matches("img"), isFigure = !original.matches("table");
+  const content = isImage ? new Image() : original.cloneNode(true);
+  content.removeAttribute("id");
+  const view = { trigger, isFigure, content, scale: 1, fitting: isFigure };
+  inspection = view;
+  viewerDrag = null;
+  resultViewer.classList.toggle("is-table", !isFigure);
+  viewerBody.className = "result-viewer-body";
+  $("#result-viewer-title").textContent = title;
+  $("#result-viewer-scale").textContent = isImage ? "—" : "100%";
+  viewerTools.forEach(button => { button.disabled = isImage; });
+  const fit = resultViewer.querySelector('[data-viewer-action="fit"]');
+  fit.textContent = isFigure ? "适应窗口" : "重置大小";
+  resultViewer.querySelector('[data-viewer-action="original"]').hidden = !isFigure;
+  viewerDownload.hidden = !isImage;
+  const container = document.createElement("div");
+  container.className = isFigure ? "result-viewer-figure" : "result-viewer-table";
+  container.append(content);
+  viewerBody.replaceChildren(container);
+  if (isImage) {
+    content.alt = original.alt;
+    content.draggable = false;
+    const src = original.currentSrc || original.src;
+    viewerDownload.href = src;
+    const loaded = () => {
+      if (inspection !== view || view.width || !content.naturalWidth) return;
+      view.width = content.naturalWidth;
+      view.height = content.naturalHeight;
+      viewerTools.forEach(button => { button.disabled = false; });
+      updateResultScale(1, true);
+    };
+    const failed = () => {
+      if (inspection !== view) return;
+      viewerBody.innerHTML = '<p class="field-help" role="status">图片暂时无法读取。</p>';
+    };
+    content.addEventListener("load", loaded, { once: true });
+    content.addEventListener("error", failed, { once: true });
+    resultViewer.showModal();
+    content.src = src;
+    if (content.complete && content.naturalWidth) loaded();
+    return;
+  }
+  viewerDownload.removeAttribute("href");
+  if (isFigure) {
+    ({ width: view.width, height: view.height } = original.viewBox.baseVal);
+  } else {
+    const actions = Array.from(original.querySelectorAll("button"));
+    content.querySelectorAll("button").forEach((button, index) => {
+      button.addEventListener("click", event => {
+        event.stopPropagation();
+        resultViewer.close();
+        if (actions[index].isConnected) actions[index].click();
+        else toast("表格已有更新，请重新打开后再操作。");
+      });
+    });
+  }
+  resultViewer.showModal();
+  updateResultScale(1, true);
+}
+
+function resultZoom(action) {
+  if (!inspection) return;
+  if (action === "close") return resultViewer.close();
+  if (action === "fit" || action === "original") return updateResultScale(1, action === "fit");
+  updateResultScale(inspection.scale * (action === "in" ? 1.25 : .8));
+}
+
+resultViewer.addEventListener("click", event => {
+  const button = event.target.closest("button[data-viewer-action]");
+  if (button) resultZoom(button.dataset.viewerAction);
+});
+resultViewer.addEventListener("keydown", event => {
+  const action = { "+": "in", "=": "in", "-": "out", "0": "fit" }[event.key];
+  if (!action || event.metaKey || event.ctrlKey || event.altKey) return;
+  event.preventDefault();
+  resultZoom(action);
+});
+resultViewer.addEventListener("close", () => {
+  if (resultViewer.open) return;
+  const trigger = inspection?.trigger;
+  inspection = null;
+  viewerDrag = null;
+  viewerBody.replaceChildren();
+  if (trigger?.isConnected && !trigger.closest("[hidden]")) trigger.focus({ preventScroll: true });
+});
+new ResizeObserver(() => {
+  if (resultViewer.open && inspection?.isFigure) updateResultScale(inspection.scale, inspection.fitting);
+}).observe(viewerBody);
+
+viewerBody.addEventListener("pointerdown", event => {
+  if (event.button !== 0 || event.pointerType === "touch" || !event.target.closest(".result-viewer-figure") ||
+      !viewerBody.classList.contains("has-pan")) return;
+  viewerDrag = { id: event.pointerId, x: event.clientX + viewerBody.scrollLeft, y: event.clientY + viewerBody.scrollTop };
+  viewerBody.setPointerCapture(event.pointerId);
+  viewerBody.classList.add("is-panning");
+  event.preventDefault();
+});
+viewerBody.addEventListener("pointermove", event => {
+  if (viewerDrag?.id !== event.pointerId) return;
+  viewerBody.scrollLeft = viewerDrag.x - event.clientX;
+  viewerBody.scrollTop = viewerDrag.y - event.clientY;
+});
+viewerBody.addEventListener("lostpointercapture", () => {
+  viewerDrag = null;
+  viewerBody.classList.remove("is-panning");
+});
+
+const workspaceDivider = $("#workspace-divider");
+const workspaceLayout = workspaceDivider.parentElement;
+const taskPanel = workspaceLayout.querySelector(".task-section");
+const widenResults = $("#widen-results");
+let dividerDrag = null;
+
+function resizeWorkspace(width) {
+  const minimum = 236, maximum = Math.max(minimum, Math.min(450, Math.floor(workspaceLayout.clientWidth * .42)));
+  const size = Math.round(Math.max(minimum, Math.min(maximum, width)));
+  workspaceLayout.style.setProperty("--task-width", `${size}px`);
+  workspaceDivider.setAttribute("aria-valuemax", maximum);
+  workspaceDivider.setAttribute("aria-valuenow", size);
+  workspaceDivider.setAttribute("aria-valuetext", `任务栏 ${size} 像素`);
+}
+
+workspaceDivider.addEventListener("pointerdown", event => {
+  if (event.button !== 0) return;
+  dividerDrag = { id: event.pointerId, offset: event.clientX - taskPanel.offsetWidth };
+  workspaceDivider.setPointerCapture(event.pointerId);
+  workspaceDivider.classList.add("is-dragging");
+  workspaceDivider.focus();
+  event.preventDefault();
+});
+workspaceDivider.addEventListener("pointermove", event => {
+  if (dividerDrag?.id === event.pointerId) resizeWorkspace(event.clientX - dividerDrag.offset);
+});
+workspaceDivider.addEventListener("lostpointercapture", () => {
+  dividerDrag = null;
+  workspaceDivider.classList.remove("is-dragging");
+});
+workspaceDivider.addEventListener("keydown", event => {
+  const width = { ArrowLeft: taskPanel.offsetWidth - 16, ArrowRight: taskPanel.offsetWidth + 16, Home: 236, End: 450 }[event.key];
+  if (width == null) return;
+  event.preventDefault();
+  resizeWorkspace(width);
+});
+widenResults.addEventListener("click", () => {
+  const wide = workspaceLayout.classList.toggle("is-wide");
+  widenResults.setAttribute("aria-pressed", String(wide));
+  widenResults.textContent = wide ? "恢复布局" : "加宽结果";
+});
+
+const viewHost = $("#main-content");
+new MutationObserver(records => {
+  for (const record of records) {
+    for (const node of record.addedNodes) if (viewHost.contains(node)) addResultInspectors(node);
+  }
+}).observe(viewHost, { childList: true, subtree: true });
+addResultInspectors(viewHost);
+
+window.addEventListener("hashchange", () => {
+  if (resultViewer.open) resultViewer.close();
+  showView(location.hash.slice(1));
+});
 document.querySelectorAll("[data-icon]").forEach((node) => { node.innerHTML = icon(node.dataset.icon); });
 load();

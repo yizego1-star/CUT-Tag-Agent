@@ -1,0 +1,8 @@
+sample_id	kind	path	reference	scope	control_id	peak_set_id	peak_mode	qvalue	normalization	bin_bp	blacklist_applied
+	chrom_sizes	demo.chrom.sizes	demo-ref	whole_genome	NA	NA	NA	NA	NA	NA	NA
+synthetic-target	coverage	target.bw	demo-ref	whole_genome	NA	NA	NA	NA	CPM	25	NA
+synthetic-igg	coverage	igg.bw	demo-ref	whole_genome	NA	NA	NA	NA	CPM	25	NA
+synthetic-target	baseline_peaks	baseline.bed	demo-ref	whole_genome	NA	demo-baseline	narrow	.01	NA	NA	false
+synthetic-target	with_igg_peaks	with-igg.bed	demo-ref	whole_genome	synthetic-igg	demo-with-igg	narrow	.01	NA	NA	false
+synthetic-target	peak_annotation	peak_annotation.tsv	demo-ref	whole_genome	NA	NA	NA	NA	NA	NA	NA
+synthetic-target	motif_enrichment	motif_enrichment.tsv	demo-ref	whole_genome	NA	NA	NA	NA	NA	NA	NA

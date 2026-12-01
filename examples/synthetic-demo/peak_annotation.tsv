@@ -1,0 +1,3 @@
+peak_id	region	nearest_gene	distance_to_tss
+demo-peak-1	promoter	DemoGeneA	20
+demo-peak-3	intergenic	DemoGeneB	450

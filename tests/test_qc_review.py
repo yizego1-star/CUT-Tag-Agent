@@ -68,7 +68,7 @@ class QcReviewTests(unittest.TestCase):
         self.root = Path(temp.name)
         (self.root / '.local').mkdir()
         (self.root / '.env').write_text('CUTTAG_LLM_BASE_URL=https://model.example/v1\nCUTTAG_LLM_MODEL=fixture\n'
-                                       'CUTTAG_LLM_API_KEY=fixture\nCUTTAG_ALLOW_MINIMAL_SUMMARY=1\n')
+                                       'CUTTAG_LLM_API_KEY=fixture-api-key\nCUTTAG_ALLOW_MINIMAL_SUMMARY=1\n')
         core = {'data_source': 'authorized_minimal_summary',
                 'parameters': {'region': 'chr1:1000000:2000000', 'normalization': 'CPM', 'bin_size': 25},
                 'execution': {'exit_code': 0, 'output_valid': True},
@@ -132,6 +132,129 @@ class QcReviewTests(unittest.TestCase):
         review['sample_id'] = 'different-sample'
         with self.assertRaisesRegex(ValueError, '没有可复用'):
             workbench.igv_inputs(review_id)
+
+    def test_sample_chat_uses_pinned_evidence_and_keeps_identifiers_local(self):
+        self.authorize()
+        workbench = Workbench(self.root)
+        sample_id, baseline_id, reference_id = 'fixture-sample', 'run-0123456789ab', 'run-0123456789ac'
+        (workbench.data_root / sample_id).mkdir(parents=True)
+        folder = workbench.pipeline.output_dir(baseline_id)
+        folder.mkdir(parents=True)
+        (folder / 'coverage.cpm.bw').write_bytes(b'fixture')
+        at = '2026-11-26T08:00:00+00:00'
+        workbench.runs[baseline_id] = {'id': baseline_id, 'sample_id': sample_id, 'mode': 'pipeline',
+                                      'status': 'completed_pipeline', 'result': {'validation': 'passed'},
+                                      'created_at': at, 'artifacts': [{'name': 'coverage.cpm.bw', 'bytes': 7}]}
+        workbench.runs[reference_id] = {'id': reference_id, 'sample_id': sample_id, 'mode': 'review',
+                                       'status': 'completed_review', 'created_at': at, 'baseline_id': baseline_id,
+                                       'track_review': {'evidence': self.payload}}
+        proposal = decision('compare_peak_sets', ['narrow_peaks', 'broad_peaks'])
+        transport = LocalModelTransport([{'reply': '可以比较。', 'proposal': proposal},
+                                         {'reply': '宽峰多 8 个。', 'proposal': None}])
+        workbench.model = ModelClient(self.root, opener=transport)
+        request = {'sample_id': sample_id, 'run_id': reference_id,
+                   'question': f'帮我比较{sample_id}在{reference_id}的峰。',
+                   'history': [{'question': f'{sample_id}已有结果吗？', 'reply': '已核对质控摘要。'}]}
+        with patch.object(workbench.model, 'status', return_value={'model_connected': True}):
+            with self.assertRaisesRegex(ValueError, '样本不一致'):
+                workbench.ask_sample_chat({**request, 'sample_id': TARGET})
+            for question in ('看看chr1:1000-2000', '/Users/example/sample.bam', '看看ACGTACGTACGTACGT'):
+                with self.assertRaisesRegex(ValueError, '去掉坐标'):
+                    workbench.ask_sample_chat({**request, 'question': question})
+            with self.assertRaisesRegex(ValueError, '只针对已选样本'):
+                workbench.ask_sample_chat({**request, 'question': f'比较一下{TARGET}。'})
+            self.assertEqual(transport.requests, [])
+            result = workbench.ask_sample_chat(request)
+        self.assertEqual(result['sample_id'], sample_id)
+        self.assertEqual(result['reply'], '宽峰多 8 个。')
+        self.assertEqual(result['comparison']['comparison']['broad_minus_narrow_peaks'], 8)
+        self.assertEqual(len(workbench.runs), 2)
+        self.assertEqual(len(transport.requests), 2)
+        self.assertIn('当前样本', transport.requests[0]['question'])
+        self.assertEqual(transport.requests[0]['history'][0]['question'], '当前样本已有结果吗？')
+        sent = json.dumps(transport.requests)
+        self.assertNotIn(sample_id, sent)
+        self.assertNotIn(reference_id, sent)
+        self.assertNotIn('chr1:', sent)
+        self.assertEqual(transport.requests[1]['evidence']['comparison'], result['comparison']['comparison'])
+
+    def test_chat_adjustment_uses_existing_human_confirmation(self):
+        scope = {'source': 'explicit_user_reply', 'schema': pair_review.SCHEMA, 'sample_ids': [TARGET],
+                 'base_url': 'https://model.example/v1', 'model': 'fixture', 'allowed': sorted(pair_review.AUTH_GROUPS)}
+        (self.root / '.local/paired_qc_authorization.json').write_text(json.dumps(scope))
+        workbench = Workbench(self.root)
+        pair = pair_fixture()
+        tune = {**decision('tune_igg_qvalue', ['comparison.rerun']), 'qvalue': .005}
+        keep = {**decision('keep', ['comparison']), 'qvalue': None}
+        invalid = {**tune, 'missing_information': ['生物学重复是否确认']}
+        transport = LocalModelTransport([
+            {'reply': '已有一次实际重跑。', 'proposal': invalid},
+            {'reply': '建议用相同参数复现。', 'proposal': tune},
+            keep,
+        ])
+        workbench.model = ModelClient(self.root, opener=transport)
+        basis = pair_review.adaptive_payload(pair)
+        reference_id = 'run-2123456789ab'
+        at = '2026-11-26T08:00:00+00:00'
+        actual = {'qvalue': .005, 'peak_count': 60, 'target': {'fragments': 1000, 'frip': .19},
+                  'igg': {'fragments': 500, 'frip': .02}}
+        workbench.runs[reference_id] = {'id': reference_id, 'sample_id': TARGET, 'mode': 'review',
+                                       'status': 'completed_review', 'created_at': at,
+                                       'track_review': {'evidence': basis, 'rerun': actual}}
+        request = {'sample_id': TARGET, 'run_id': reference_id, 'question': '能否用同一参数复现？'}
+        with patch.object(workbench.hospital_pair, 'sample', return_value={'id': TARGET, 'pair': pair}), \
+                patch.object(workbench.model, 'status', return_value={'model_connected': True, 'minimal_summary_allowed': True}), \
+                patch('cuttag_web.server.rerun_peaks', return_value=(actual, [])) as tool:
+            rejected = workbench.ask_sample_chat(request)
+            self.assertEqual(rejected['reply'], '已有一次实际重跑。')
+            self.assertIn('文字建议', rejected['notice'])
+            self.assertNotIn('suggested_run', rejected)
+            self.assertEqual(len(workbench.runs), 1)
+            tool.assert_not_called()
+            suggested = workbench.ask_sample_chat(request)['suggested_run']
+            self.assertEqual(suggested['sample_id'], TARGET)
+            self.assertEqual(suggested['status'], 'awaiting_rerun')
+            self.assertEqual(suggested['track_review']['peak_executions'], 0)
+            self.assertEqual(transport.requests[1]['evidence']['comparison']['rerun'], actual)
+            self.assertEqual(suggested['track_review']['evidence'], basis)
+            self.assertEqual(suggested['track_review']['answer']['decision']['evidence_used'], ['comparison'])
+            tool.assert_not_called()
+            workbench.decide_paired_rerun(suggested['id'], True)
+            for _ in range(200):
+                result = workbench.get_run(suggested['id'])
+                if result['status'] not in ('queued', 'running'):
+                    break
+                time.sleep(.01)
+            self.assertEqual(result['status'], 'completed_review')
+            self.assertTrue(result['paired_rerun_accepted'])
+            self.assertEqual(result['actual_model_requests'], 2)
+            self.assertEqual(result['track_review']['rerun'], actual)
+            self.assertEqual(result['track_review']['reassessment']['decision'], keep)
+            self.assertTrue(any('已发起新旧找峰结果的模型复评' in event['message'] for event in result['events']))
+            tool.assert_called_once()
+
+    def test_chat_accepts_text_and_retries_incomplete_replies_without_creating_actions(self):
+        self.authorize()
+        comparison = {'reply': '可以比较两种候选峰。', 'proposal': decision('compare_peak_sets', ['narrow_peaks', 'broad_peaks'])}
+        nested = '{"reply":' + json.dumps(comparison) + ',"proposal":'
+        transport = LocalModelTransport([
+            '<think>内部过程</think>已有分析产物，可以比较。',
+            '{"reply":"已有可读答复。","proposal":{',
+            nested,
+            comparison,
+            '<think>未结束的内部过程',
+            '只根据已有统计做判断。',
+        ])
+        model = ModelClient(self.root, opener=transport)
+        with patch.object(model, 'status', return_value={'model_connected': True}):
+            def ask():
+                return model.ask_sample('fixture-sample', self.payload, '是否已有结果？', [], {}, ())['decision']
+
+            self.assertEqual(ask(), {'reply': '已有分析产物，可以比较。', 'proposal': None})
+            self.assertEqual(ask(), {'reply': '已有可读答复。', 'proposal': None})
+            self.assertEqual(ask(), {'reply': '可以比较两种候选峰。', 'proposal': None})
+            self.assertEqual(ask(), {'reply': '只根据已有统计做判断。', 'proposal': None})
+        self.assertEqual(len(transport.requests), 6)
 
     def test_paired_web_review_requires_its_scope_and_reuses_computed_igg(self):
         pair = pair_fixture()

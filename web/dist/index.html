@@ -26,7 +26,7 @@
         <div class="page-heading"><h1 id="workspace-heading">分析工作台</h1><button class="text-button" data-go="samples">打开样本库</button></div>
         <div id="workspace-advice" hidden></div>
         <div class="workspace-layout">
-          <section class="task-section" aria-labelledby="task-heading">
+          <section class="task-section" id="workspace-task-panel" aria-labelledby="task-heading">
             <h2 id="task-heading">创建任务</h2>
             <form id="task-form">
               <div class="field"><label for="sample-select">本地样本</label><select id="sample-select" required aria-describedby="selected-sample-summary"><option value="">正在读取样本…</option></select><p class="field-help" id="selected-sample-summary"></p></div>
@@ -43,16 +43,30 @@
               <h2 id="workspace-results-heading">已有结果</h2><ul id="workspace-results-list"></ul>
             </section>
           </section>
+          <div class="workspace-divider" id="workspace-divider" role="separator" tabindex="0" aria-orientation="vertical"
+            aria-label="调整任务栏和结果栏宽度" aria-controls="workspace-task-panel" aria-valuemin="236" aria-valuemax="450" aria-valuenow="316"></div>
           <section class="run-section" id="current-run-panel" aria-labelledby="run-heading">
-            <div class="section-heading"><h2 id="run-heading">当前记录</h2><span class="status" id="current-run-label"></span></div>
+            <div class="section-heading"><h2 id="run-heading">当前记录</h2><div class="section-actions">
+              <span class="status" id="current-run-label"></span>
+              <button class="text-button" id="widen-results" type="button" aria-controls="current-run-panel" aria-pressed="false" hidden>加宽结果</button>
+            </div></div>
             <div class="empty-state" id="run-empty"><h3>暂无运行记录</h3><p>创建任务后可查看步骤、结果和结束状态。</p></div>
             <div id="run-content" hidden></div>
           </section>
         </div>
       </section>
       <section class="view" id="view-samples" aria-labelledby="samples-heading" hidden>
-        <div class="page-heading"><h1 id="samples-heading">样本库</h1></div>
+        <div class="page-heading"><h1 id="samples-heading">样本库</h1><button class="button secondary" type="button" data-go="result-packages">导入计算结果</button></div>
         <div id="samples-content"><p class="muted">正在读取样本…</p></div>
+      </section>
+      <section class="view" id="view-result-packages" aria-labelledby="packages-heading" hidden>
+        <div class="page-heading"><h1 id="packages-heading">导入计算结果</h1><button class="text-button" type="button" data-go="samples">返回样本库</button></div>
+        <section class="library-section" aria-label="本地结果包">
+          <p class="field-help">把计算同学交回的文件夹放在项目的 <code>data/result_packages/</code> 下。</p>
+          <button class="button secondary" type="button" id="refresh-result-packages">检查结果包</button>
+          <p id="result-package-status" class="field-help" role="status"></p>
+          <div id="result-package-content"></div>
+        </section>
       </section>
       <section class="view" id="view-history" aria-labelledby="history-heading" hidden>
         <div class="page-heading"><h1 id="history-heading">运行记录</h1><button class="button secondary" id="history-create" data-go="workspace">创建任务</button></div>
@@ -72,6 +86,43 @@
       </section>
     </main>
   </div>
+  <button class="button primary agent-chat-launcher" id="agent-chat-launcher" type="button" aria-haspopup="dialog" aria-controls="agent-chat" disabled>问 Agent</button>
+  <dialog class="agent-chat" id="agent-chat" aria-labelledby="agent-chat-title">
+    <header class="agent-chat-header">
+      <div>
+        <h2 id="agent-chat-title">问 Agent</h2>
+        <p class="agent-chat-scope" id="agent-chat-scope"></p>
+        <p class="field-help" id="agent-chat-source"></p>
+      </div>
+      <button class="text-button" id="agent-chat-close" type="button">关闭</button>
+    </header>
+    <div class="agent-chat-log" id="agent-chat-log" role="log" aria-label="样本对话"></div>
+    <form class="agent-chat-form" id="agent-chat-form">
+      <label for="agent-chat-question">你的问题</label>
+      <textarea id="agent-chat-question" rows="3" maxlength="500" required aria-describedby="agent-chat-scope agent-chat-note"
+        placeholder="例如：这份样本的候选峰需要调整吗？"></textarea>
+      <p class="field-help" id="agent-chat-note">问题会与获准的质控摘要一起发给当前模型。</p>
+      <p class="agent-chat-status" id="agent-chat-status" role="status"></p>
+      <button class="button primary" id="agent-chat-send" type="submit">发送</button>
+    </form>
+  </dialog>
+  <dialog class="result-viewer" id="result-viewer" aria-labelledby="result-viewer-title">
+    <header class="result-viewer-header">
+      <h2 id="result-viewer-title"></h2>
+      <button class="button secondary" type="button" data-viewer-action="close" autofocus>关闭</button>
+    </header>
+    <div class="result-viewer-tools" aria-label="缩放操作">
+      <div class="result-viewer-zoom">
+        <button class="button secondary" type="button" data-viewer-action="out" aria-label="缩小">−</button>
+        <output id="result-viewer-scale" aria-live="polite"></output>
+        <button class="button secondary" type="button" data-viewer-action="in" aria-label="放大">+</button>
+      </div>
+      <button class="button secondary" type="button" data-viewer-action="fit">适应窗口</button>
+      <button class="button secondary" type="button" data-viewer-action="original">原始大小</button>
+      <a class="text-button" id="result-viewer-download" download hidden>下载原图</a>
+    </div>
+    <div class="result-viewer-body" id="result-viewer-body" tabindex="0" aria-label="查看内容"></div>
+  </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>
