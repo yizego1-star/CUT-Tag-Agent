@@ -1,13 +1,21 @@
 """Check result-package entry points and existing QC evidence without running analysis."""
+import csv
 import gzip
 import json
 import math
 import re
 import shlex
 import struct
+from copy import deepcopy
+from io import TextIOWrapper
+from zipfile import BadZipFile, ZipFile
 
 from .result_packages import bigwig_chroms, chrom_sizes, indexed, indexed_bam_header, value
+from .supercomputer_files import SSHUnavailable
 
+TOOL_NAMES = {'fastqc': 'FastQC', 'fastp': 'fastp', 'multiqc': 'MultiQC', 'bowtie2': 'Bowtie 2',
+              'samtools': 'SAMtools', 'bedtools': 'BEDTools', 'deeptools': 'deepTools', 'macs3': 'MACS3',
+              'bioconductor-chipseeker': 'ChIPseeker', 'homer': 'HOMER'}
 
 def small_json(path):
     if path.stat().st_size > 8 * 1024 * 1024:
@@ -21,6 +29,9 @@ def fastp_metrics(path, qc):
     for prefix, phase in (('raw', 'before_filtering'), ('clean', 'after_filtering')):
         reads, q30 = (summary[phase][key] for key in ('total_reads', 'q30_rate'))
         saved_reads, saved_q30 = (value(qc, f'{prefix}_{key}') for key in ('reads', 'q30'))
+        if not saved_reads and value(qc, f'{prefix}_read_pairs'):
+            saved_reads = 2 * int(qc[f'{prefix}_read_pairs'])
+        saved_q30 = saved_q30 or value(qc, f'{prefix}_q30_rate')
         if (type(reads) is not int or reads <= 0 or type(q30) not in (int, float) or not 0 <= q30 <= 1
                 or (saved_reads and int(saved_reads) != reads)
                 or (saved_q30 and not math.isclose(float(saved_q30), q30, rel_tol=0, abs_tol=0.000001))):
@@ -29,6 +40,55 @@ def fastp_metrics(path, qc):
     if metrics['clean_reads'] > metrics['raw_reads']:
         raise ValueError('清理后的读段数超出清理前')
     return metrics
+
+
+def fastqc_summary(path):
+    with path.open('rb') as stream, ZipFile(stream) as archive:
+        summary, = (entry for entry in archive.infolist() if entry.filename.endswith('/summary.txt'))
+        if summary.file_size > 65536:
+            raise ValueError('FastQC 摘要过大')
+        rows = [line.split('\t') for line in archive.read(summary).decode('utf-8').splitlines()]
+    if not rows or any(len(row) != 3 or row[0] not in ('PASS', 'WARN', 'FAIL') for row in rows):
+        raise ValueError('FastQC 检查项格式无效')
+    return {status: [label for row_status, label, _ in rows if row_status == status]
+            for status in ('PASS', 'WARN', 'FAIL')}
+
+
+def alignment_rate(path):
+    if path.stat().st_size > 1024 * 1024:
+        raise ValueError('Bowtie 2 日志超出大小限制')
+    match = re.search(r'^([\d.]+)% overall alignment rate$', path.read_text(encoding='utf-8'), re.MULTILINE)
+    if not match or not 0 <= float(match[1]) <= 100:
+        raise ValueError('Bowtie 2 日志缺少有效的总比对率')
+    return float(match[1]) / 100
+
+
+def software_versions(package, sample_id):
+    if intake := package.remote_index.get('intake'):
+        return dict(intake['software_versions'])
+    versions = {}
+    for kind in ('analysis_environment', 'annotation_environment', 'r_session'):
+        try:
+            path = package.delivery_asset(sample_id, 'package', kind)
+            if path.stat().st_size > 1024 * 1024:
+                continue
+            text = path.read_text(encoding='utf-8')
+        except SSHUnavailable:
+            raise
+        except (ValueError, OSError):
+            continue
+        if kind == 'r_session':
+            actual = re.search(r'\bChIPseeker_([0-9.]+)', text)
+            if actual:
+                versions['ChIPseeker'] = actual[1]
+        else:
+            for line in text.splitlines():
+                package_name = line.rsplit('/', 1)[-1]
+                for name, label in TOOL_NAMES.items():
+                    version = re.match(rf'{re.escape(name)}-([0-9][0-9A-Za-z._+]+)-', package_name, re.IGNORECASE)
+                    if version:
+                        versions.setdefault(label, version[1])
+    return versions
 
 
 def flagstat_fragments(path):
@@ -73,19 +133,51 @@ def bowtie2_input(header):
 
 
 def tss_matrix_settings(path):
-    with gzip.open(path, 'rt', encoding='utf-8') as stream:
+    with path.open('rb') as source, gzip.GzipFile(fileobj=source) as compressed, TextIOWrapper(compressed, encoding='utf-8') as stream:
         header = stream.readline(512 * 1024)
     if not header.startswith('@'):
         raise ValueError('缺少 deepTools 矩阵头')
     row = json.loads(header[1:])
-    if row['ref point'] != ['TSS']:
+    boundaries = row['sample_boundaries']
+    track_count = len(boundaries) - 1
+    if track_count < 1 or row['ref point'] != ['TSS'] * track_count:
         raise ValueError('此矩阵需要按 TSS 对齐')
-    left, right, step = (row[key][0] for key in ('upstream', 'downstream', 'bin size'))
-    regions, bins = (row[key][-1] for key in ('group_boundaries', 'sample_boundaries'))
-    if (any(type(n) is not int or n <= 0 for n in (left, right, step, regions, bins))
-            or row['sample_boundaries'] != [0, bins] or bins * step != left + right):
+    fields = ('upstream', 'downstream', 'bin size')
+    left, right, step = (row[key][0] for key in fields)
+    regions = row['group_boundaries'][-1]
+    if (any(type(n) is not int or n <= 0 for n in (left, right, step, regions))
+            or any(row[key] != [n] * track_count for key, n in zip(fields, (left, right, step)))
+            or (left + right) % step
+            or boundaries != [n * ((left + right) // step) for n in range(track_count + 1)]):
         raise ValueError('基因起点矩阵的窗口或分箱不一致')
-    return {'upstream_bp': left, 'downstream_bp': right, 'bin_bp': step, 'regions': regions}
+    details = {'upstream_bp': left, 'downstream_bp': right, 'bin_bp': step, 'regions': regions}
+    if 'sample_labels' in row:
+        labels = row['sample_labels']
+        if not isinstance(labels, list) or len(labels) != track_count or any(not isinstance(label, str) for label in labels):
+            raise ValueError('基因起点矩阵的轨道标签无效')
+        details['sample_labels'] = labels
+    return details
+
+
+def tss_average_signal(path, settings):
+    if path.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError('TSS 平均信号表超出大小限制')
+    start, stop, step = -settings['upstream_bp'], settings['downstream_bp'], settings['bin_bp']
+    labels = settings['sample_labels']
+    bins = range(start, stop, step)
+    values = {}
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        for row in csv.DictReader(stream, delimiter='\t', strict=True):
+            left = int(row['bin_start_bp'])
+            key = (row['sample_id'], left)
+            signal = float(row['mean_cpm'])
+            if (key[0] not in labels or left not in bins or key in values or int(row['bin_end_bp']) != left + step
+                    or int(row['n_genes']) != settings['regions'] or not math.isfinite(signal) or signal < 0):
+                raise ValueError('TSS 平均信号与热图矩阵的样本或区间不一致')
+            values[key] = row['mean_cpm']
+    if len(values) != len(labels) * len(bins):
+        raise ValueError('TSS 平均信号表缺少分箱记录')
+    return {'labels': labels, 'rows': [[left, left + step, *(values[(label, left)] for label in labels)] for left in bins]}
 
 
 def fastq_file(path):
@@ -113,6 +205,9 @@ class PackageIntake:
                 'conditions': len(conditions), 'targets_with_group_and_replicate': replicate_rows}
 
     def sample(self, sample_id):
+        for saved in self.package.remote_index.get('intake', {}).get('samples', ()):
+            if saved['sample_id'] == sample_id:
+                return deepcopy(saved)
         row = self.package.samples[(sample_id,)]
         ref = row['reference']
         qc = self.qc.get((sample_id,), {})
@@ -122,7 +217,7 @@ class PackageIntake:
         def check(key, label, kinds, validate, shared=()):
             items = [sources.get((sample_id, kind, ref)) for kind in kinds]
             if not any(items):
-                states[key] = 'missing'
+                states[key] = 'remote' if all(kind in self.package.retained_kinds(sample_id) for kind in kinds) else 'missing'
                 return None
             states[key] = 'invalid'
             try:
@@ -130,7 +225,9 @@ class PackageIntake:
                 if any(item is None for item in items):
                     raise ValueError('缺少成套文件')
                 result = validate(*(self.package.finished_file(item) for item in items))
-            except (ValueError, OSError, KeyError, IndexError, TypeError, EOFError, struct.error) as exc:
+            except SSHUnavailable:
+                raise
+            except (ValueError, OSError, KeyError, IndexError, TypeError, EOFError, struct.error, BadZipFile) as exc:
                 issues[key] = f'{label}待核对（{exc if isinstance(exc, ValueError) else "文件或格式不完整"}）'
                 return None
             states[key] = 'ready'
@@ -163,6 +260,14 @@ class PackageIntake:
         host_header = check('bam', '宿主 BAM/BAI', ('bam', 'bai'), validate_bam, ('chrom_sizes',))
         check('bigwig', 'BigWig 轨道', ('coverage',), lambda track, sizes: bigwig_chroms(track, chrom_sizes(sizes)), ('chrom_sizes',))
         fastp = check('fastp', 'fastp 质控', ('fastp',), lambda path: fastp_metrics(path, qc))
+        alignment = check('alignment_rate', 'Bowtie 2 比对率', ('bowtie2_log',), alignment_rate)
+        fastqc = []
+        for phase, label in (('before', '清理前'), ('after', '清理后')):
+            for mate in (1, 2):
+                kind = f'fastqc_{phase}_r{mate}_zip'
+                checks = check(kind, f'{label} FastQC R{mate}', (kind,), fastqc_summary)
+                if checks:
+                    fastqc.append({'phase': label, 'mate': mate, 'modules': checks})
         host = check('host_qc', '宿主片段计数', ('alignment_qc',), lambda path: checked_fragments(path, 'effective_fragments'))
         spike = check('spikein', '外标比对', ('spikein_bam', 'spikein_bai', 'spikein_alignment_qc'),
                       validate_spikein, ('spikein_reference',))
@@ -172,9 +277,38 @@ class PackageIntake:
         return {
             'sample_id': sample_id, 'role': row['role'], 'reference': ref, 'source': source,
             'states': states, 'issues': list(issues.values()), 'fastp': fastp, 'tss': matrix,
-            'host_fragments': host if host_header is not None else None, 'spikein_fragments': spike,
+            'fastqc': fastqc, 'alignment_rate': alignment,
+            'host_fragments': host if host_header is not None or states['bam'] == 'remote' else None, 'spikein_fragments': spike,
         }
 
     def case(self, sample_id):
         pair = self.package.pair(sample_id)
-        return {'design': self.design(), 'samples': [self.sample(row['sample_id']) for row in pair.values()]}
+        if intake := self.package.remote_index.get('intake'):
+            return deepcopy(intake)
+        result = {'design': self.design(), 'samples': [self.sample(row['sample_id']) for row in pair.values()],
+                  'software_versions': software_versions(self.package, sample_id)}
+        reference = pair['target']['reference']
+        notes = self.package.manifest.get(('', 'delivery_notes', reference))
+        if notes:
+            try:
+                with self.package.finished_file(notes).open(encoding='utf-8') as stream:
+                    result['delivery_notes'] = stream.read(16 * 1024)
+            except SSHUnavailable:
+                raise
+            except (ValueError, OSError) as exc:
+                result['delivery_notes_issue'] = f'交付说明待核对（{exc}）'
+        matrix = self.package.manifest.get(('', 'tss_matrix', reference))
+        if matrix:
+            try:
+                details = tss_matrix_settings(self.package.finished_file(matrix))
+                if set(details.get('sample_labels', ())) != {row['sample_id'] for row in pair.values()}:
+                    raise ValueError('热图矩阵的轨道与交付样本不一致')
+                result['signal'] = details
+                average = self.package.manifest.get(('', 'average_signal', reference))
+                if average:
+                    result['average_signal'] = tss_average_signal(self.package.finished_file(average), details)
+            except SSHUnavailable:
+                raise
+            except (ValueError, OSError, KeyError, TypeError, IndexError, EOFError, csv.Error) as exc:
+                result['signal_issue'] = f'TSS 热图矩阵待核对（{exc}）'
+        return result

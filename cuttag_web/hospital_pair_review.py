@@ -4,7 +4,11 @@ from math import isfinite
 
 SCHEMA = 'cuttag_paired_qc_v1'
 AUTH_GROUPS = {'settings', 'baseline', 'spikein', 'experiment_context', 'comparison'}
+DELIVERY_SCHEMA = 'cuttag_delivered_pair_qc_v1'
+DELIVERY_GROUPS = AUTH_GROUPS - {'spikein'}
 PENDING = {'target_antibody', 'biological_replicates', 'control_design', 'igv_review', 'spikein_quantitation'}
+VERIFICATION_PROMPT = ('experiment_context 中的 confirmed 表示人员已核对该项。将核对状态与实际峰和片段统计一起考虑。'
+                       '仅凭核对状态不能推断抗体名称、独立样本数量、图像结论或科学验收。')
 QVALUES = (0.005, 0.02)
 SYSTEM = """你负责复核一组 CUT&Tag 目标与匹配 IgG。用中文具体说明已知结果支持什么，以及下一步需要什么。
 settings 描述已经完成的候选窄峰试算。baseline 是无 IgG 找峰。target 和 igg 分别代表目标和对照的双端片段数及落在候选峰内的比例。
@@ -13,7 +17,48 @@ settings 描述已经完成的候选窄峰试算。baseline 是无 IgG 找峰。
 只输出 JSON，恰好六项：action（keep、request_evidence 或 compare_igg）、bin_size（null）、assessment（中文评估）、reason（中文理由）、missing_information（只填 experiment_context 中确有必要且为 unconfirmed 的字段名）、evidence_used（实际引用的输入组名）。keep 表示保留供探索。request_evidence 需指出至少一个影响下一步的待确认项。只有首轮可选 compare_igg，复评必须引用 comparison。不要输出命令、路径或额外参数。"""
 
 
-def review_prompt(payload, adaptive=False):
+def qvalue_options(current):
+    candidates = (float(f'{current / 2:.8g}'), min(1.0, float(f'{current * 2:.8g}')))
+    return tuple(q for q in candidates if q > 0 and q != current)
+
+
+def review_prompt(payload, adaptive=False, *, trial=False):
+    remaining = ', '.join(sorted(pending_fields(payload)))
+    missing = (f'missing_information 仅可从本次待核对项中选必要的英文原字段名 {remaining}，无项目时填写 []。'
+               if remaining else '本次待核对项为空，missing_information 填 []，选择非 request_evidence 的动作。')
+    if payload['data_source'] == DELIVERY_SCHEMA:
+        if adaptive:
+            old = payload['settings']['qvalue']
+            if 'rerun' in payload['comparison']:
+                return (
+                    '超算找峰和结果回传均已完成。baseline 是无 IgG 峰，comparison 是带 IgG 的原结果，'
+                    'comparison.rerun 是同一批片段重跑的结果。比较两轮带 IgG 的峰数、目标和 IgG 落峰比例。'
+                    '放宽阈值时目标落峰比例有增加，或收紧阈值时 IgG 落峰比例有下降，且目标仍有落峰，才可倾向新版。'
+                    '解释信号与背景的取舍，科学验收留给人工。已执行的 q 值可在理由中引用。'
+                    '只输出六字段 JSON。action 可填 keep、prefer_rerun 或 request_evidence。bin_size 填 null。'
+                    'assessment 和 reason 各用一句中文说明依据，引用关键数值。直接给结果。'
+                    'missing_information 填必要的待核对字段。'
+                    'evidence_used 至少包含 baseline 和 comparison，可含 settings、experiment_context。'
+                    f'{VERIFICATION_PROMPT}{missing}')
+            choices = ' 或 '.join(f'{q:g}' for q in qvalue_options(old))
+            phase = (f'用户请求一次参数敏感性试算。根据现有统计选一个可以验证的方向及阈值 {choices}，说明预期变化和代价。'
+                     if trial else f'根据证据可保留、补证据，或建议一次阈值试算，可选 q 为 {choices}。')
+            phase += '可选动作 keep、request_evidence、tune_igg_qvalue。'
+            return (f'复核真实 CUT&Tag 配对交付。baseline 是无 IgG 峰，comparison 是带 IgG 峰，原 q={old:g}。'
+                    f'{phase}只改带 IgG 找峰的 q，其余设置和有效片段保持一致。科学验收留给人工。'
+                    '根据数据独立决定。确认前不会执行。只发七个字段的 JSON 对象。action 填所选动作，bin_size 填 null，'
+                    'qvalue 只在建议试算时填数值，其余填 null。assessment 和 reason 用中文，引用实际数值。'
+                    'evidence_used 至少含 baseline 和 comparison，可含 settings、experiment_context。'
+                    f'{VERIFICATION_PROMPT}{missing}')
+        return (
+            '用中文复核一组 CUT&Tag 目标与匹配 IgG。baseline 是无 IgG 找峰，comparison 是带 IgG 找峰；'
+            '两套使用同一对双端片段。settings 是这次交付的实际参数。结合两套峰数、目标落峰比例和 IgG 落峰比例，说明信号保留和背景降低的取舍。'
+            'CPM 用于浏览。没有外标定量证据，实验背景以 experiment_context 为准。勿编造信息或据单个指标宣布科学验收。'
+            '只输出含六项的 JSON 对象。action 填 keep 或 request_evidence。bin_size 填 null。assessment 和 reason 用中文。'
+            'evidence_used 至少包含 baseline 和 comparison，可同时引用 settings 和 experiment_context。'
+            f'{VERIFICATION_PROMPT}{missing}'
+            'request_evidence 需指出至少一项影响下一步的证据。'
+        )
     if adaptive:
         screen = payload['comparison'].get('igv_screen')
         igv = ('comparison.igv_screen 是启动时已准备好的全基因组区域统计。igv_examples_reviewed 是另有人工查看记录的窗口数，0 表示仅做自动统计。'
@@ -43,13 +88,13 @@ def review_prompt(payload, adaptive=False):
                 '只输出一个 JSON 对象，恰好七项：action、bin_size（null）、qvalue、assessment、reason、missing_information、evidence_used。'
                 f'assessment 和 reason 都写中文。evidence_used 必须引用 comparison，可附加 igv_screen（如有）。'
                 f'组名只可选 {", ".join(evidence)}。'
-                f'missing_information 只填这些留待验收的英文原字段名：{", ".join(sorted(pending_fields(payload)))}。无项目时用 []。')
+                f'{VERIFICATION_PROMPT}{missing}')
     actions = ['keep', 'request_evidence']
     if 'comparison' not in payload:
         actions.append('compare_igg')
     evidence = sorted(AUTH_GROUPS.intersection(payload))
     return (SYSTEM + f'\n本轮 action 可选 {", ".join(actions)}。evidence_used 只能从 {", ".join(evidence)} 选取组名。'
-            f'missing_information 只填这些字段名：{", ".join(sorted(PENDING))}。两个数组的字段名都用原样英文，不填解释。')
+            f'{VERIFICATION_PROMPT}{missing}')
 
 
 def peak_metrics(pair, key):
@@ -139,14 +184,52 @@ def validate_igv_changes(changes, screen):
         raise ValueError('新阈值的 IgG 区间信号中位数无效')
 
 
+def validate_delivery(payload, adaptive=False):
+    if set(payload) != {'data_source', *DELIVERY_GROUPS}:
+        raise ValueError('超算交付包的复核摘要字段不符合约定')
+    settings = payload['settings']
+    if (not isinstance(settings, dict) or set(settings) != {'bin_bp', 'qvalue', 'peak_mode', 'normalization', 'blacklist_applied'}
+            or type(settings['bin_bp']) is not int or not 0 < settings['bin_bp'] <= 10000
+            or type(settings['qvalue']) not in (int, float) or not 0 < settings['qvalue'] <= 1
+            or settings['peak_mode'] not in ('narrow', 'broad') or settings['normalization'] != 'CPM'
+            or (settings['blacklist_applied'] is not None and type(settings['blacklist_applied']) is not bool)):
+        raise ValueError('超算交付包的轨道或找峰参数无效')
+    validate_metrics(payload['baseline'])
+    comparison = payload['comparison']
+    if not isinstance(comparison, dict) or comparison.get('action') != 'compare_igg':
+        raise ValueError('超算交付包缺少带 IgG 候选峰的复核统计')
+    exclude = {'action', 'rerun'} if adaptive else {'action'}
+    validate_metrics({key: value for key, value in comparison.items() if key not in exclude})
+    if any(comparison[role]['fragments'] != payload['baseline'][role]['fragments'] for role in ('target', 'igg')):
+        raise ValueError('两套候选峰对应的片段总数不一致')
+    validate_experiment_context(payload['experiment_context'])
+    if adaptive and 'rerun' in comparison:
+        rerun = comparison['rerun']
+        if not isinstance(rerun, dict) or rerun.get('qvalue') not in qvalue_options(settings['qvalue']):
+            raise ValueError('超算回传阈值与基线不匹配')
+        validate_metrics({k: v for k, v in rerun.items() if k != 'qvalue'})
+        if any(rerun[role]['fragments'] != comparison[role]['fragments'] for role in ('target', 'igg')):
+            raise ValueError('超算回传的有效片段数与首包不一致')
+
+
+def validate_experiment_context(actual, igv='unconfirmed'):
+    expected = {'matched_igg': 'confirmed', **dict.fromkeys(PENDING, 'unconfirmed'), 'igv_review': igv}
+    if (not isinstance(actual, dict) or set(actual) != set(expected)
+            or any(state != expected[key] and (key not in PENDING or state != 'confirmed')
+                   for key, state in actual.items())):
+        raise ValueError('配对复核实验状态不符合约定')
+
+
 def validate_payload(payload, adaptive=False):
+    if isinstance(payload, dict) and payload.get('data_source') == DELIVERY_SCHEMA:
+        return validate_delivery(payload, adaptive)
     fields = {'data_source', *(AUTH_GROUPS - {'comparison'})}
     if (not isinstance(payload, dict) or set(payload) not in (fields, fields | {'comparison'})
             or payload['data_source'] != SCHEMA):
         raise ValueError('配对复核摘要字段不符合约定')
     if payload['settings'] != {'bin_bp': 25, 'qvalue': 0.01, 'peak_mode': 'narrow', 'normalization': 'CPM', 'blacklist_applied': False}:
         raise ValueError('配对复核参数与已校验试算不符')
-    context = {'matched_igg': 'confirmed', **dict.fromkeys(PENDING, 'unconfirmed')}
+    igv = 'unconfirmed'
     metrics = payload['baseline']
     validate_metrics(metrics)
     if adaptive and 'comparison' not in payload:
@@ -159,7 +242,7 @@ def validate_payload(payload, adaptive=False):
         validate_metrics({key: value for key, value in comparison.items() if key not in excluded})
         if adaptive and 'igv_screen' in comparison:
             validate_igv(comparison['igv_screen'], metrics['peak_count'])
-            context['igv_review'] = screen_status(comparison['igv_screen'])
+            igv = screen_status(comparison['igv_screen'])
         if any(comparison[role]['fragments'] != metrics[role]['fragments'] for role in ('target', 'igg')):
             raise ValueError('两套候选峰对应的片段总数不一致')
         if adaptive and 'rerun' in comparison:
@@ -173,8 +256,7 @@ def validate_payload(payload, adaptive=False):
             validate_metrics({key: value for key, value in rerun.items() if key not in excluded_rerun})
             if any(rerun[role]['fragments'] != metrics[role]['fragments'] for role in ('target', 'igg')):
                 raise ValueError('新候选峰与原峰使用的配对片段总数不一致')
-    if payload['experiment_context'] != context:
-        raise ValueError('配对复核实验状态不符合约定')
+    validate_experiment_context(payload['experiment_context'], igv)
     spike = payload['spikein']
     if (not isinstance(spike, dict) or set(spike) != {'addition_stage', 'dose_pg', 'cells_per_dose', 'actual_counts_known', 'target', 'igg'}
             or spike['addition_stage'] != 'after_fragmentation' or spike['dose_pg'] != 1 or spike['cells_per_dose'] != 200000
@@ -195,7 +277,7 @@ def validate_metrics(metrics):
             raise ValueError('配对复核的片段计数或落峰比例无效')
 
 
-def resolve_igv_evidence(keys, payload):
+def resolve_evidence_groups(keys, payload):
     """Accept references to existing subfields and store their stable display group."""
     resolved = []
     for key in keys:
@@ -224,12 +306,14 @@ def validate_decision(value, payload, adaptive=False):
     if adaptive:
         fields.add('qvalue')
         actions.add('prefer_rerun' if rerun else 'tune_igg_qvalue')
-        if not rerun:
+        if not rerun and payload['data_source'] != DELIVERY_SCHEMA:
             actions.add('compare_igg')
         if 'igv_screen' in payload.get('comparison', {}):
             actions.discard('request_evidence')
     else:
         actions.add('compare_igg')
+    if rerun and isinstance(value, dict) and set(value) == fields - {'qvalue'}:
+        value = {**value, 'qvalue': None}
     if (not isinstance(value, dict) or set(value) != fields or value['bin_size'] is not None
             or not isinstance(value['action'], str) or value['action'] not in actions
             or any(not isinstance(value[key], str) or not 1 <= len(value[key].strip()) <= 2000 for key in ('assessment', 'reason'))):
@@ -240,26 +324,32 @@ def validate_decision(value, payload, adaptive=False):
             or len(set(missing)) != len(missing) or (value['action'] == 'request_evidence' and not missing)):
         raise ValueError('模型所请求的信息超出当前待确认范围')
     available = AUTH_GROUPS.intersection(payload)
-    if adaptive and 'igv_screen' in payload.get('comparison', {}) and isinstance(evidence, list):
-        evidence = resolve_igv_evidence(evidence, payload)
-        available.add('igv_screen')
+    has_igv_screen = adaptive and 'igv_screen' in payload.get('comparison', {})
+    if (has_igv_screen or rerun) and isinstance(evidence, list):
+        evidence = resolve_evidence_groups(evidence, payload)
+        if has_igv_screen:
+            available.add('igv_screen')
         value = {**value, 'evidence_used': evidence}
     if (not isinstance(evidence, list) or not evidence or any(not isinstance(key, str) or key not in available for key in evidence)
             or len(set(evidence)) != len(evidence)):
         raise ValueError('配对复核只允许引用已提供的证据')
     cited_comparison = 'comparison' in evidence or ('igv_screen' in evidence and not rerun)
     if ('comparison' in payload and (not cited_comparison or (not adaptive and value['action'] == 'compare_igg'))
-            or value['action'] == 'compare_igg' and 'baseline' not in evidence):
+            or (value['action'] == 'compare_igg' or payload['data_source'] == DELIVERY_SCHEMA) and 'baseline' not in evidence):
         raise ValueError('比较仅可执行一次，且必须引用已提供的峰证据')
     if adaptive:
         tuning = value['action'] == 'tune_igg_qvalue'
-        if (tuning and value['qvalue'] not in QVALUES) or (not tuning and value['qvalue'] is not None):
+        old_q = payload['settings']['qvalue']
+        if rerun and type(value['qvalue']) in (int, float) and value['qvalue'] in (old_q, rerun['qvalue']):
+            value = {**value, 'qvalue': None}
+        choices = qvalue_options(old_q) if payload['data_source'] == DELIVERY_SCHEMA else QVALUES
+        if (tuning and (type(value['qvalue']) not in (int, float) or value['qvalue'] not in choices)) or (not tuning and value['qvalue'] is not None):
             raise ValueError('调参只能选择允许的 q 值，结束动作不可再改参数')
         if value['action'] == 'prefer_rerun':
             previous = payload['comparison']
-            moves_in_goal_direction = (rerun['igg']['frip'] < previous['igg']['frip'] if rerun['qvalue'] < .01 else
+            moves_in_goal_direction = (rerun['igg']['frip'] < previous['igg']['frip'] if rerun['qvalue'] < old_q else
                                        rerun['target']['frip'] > previous['target']['frip'])
-            if rerun['qvalue'] > .01 and 'igv_changes' in rerun:
+            if rerun['qvalue'] > old_q and 'igv_changes' in rerun:
                 moves_in_goal_direction = moves_in_goal_direction and rerun['igv_changes']['removed_now_overlapping']['target_higher'] > 0
             if not moves_in_goal_direction or not rerun['target']['frip']:
                 raise ValueError('实际统计没有支持新阈值的预期收益')

@@ -4,7 +4,10 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 
 const origin = process.env.CUTTAG_TEST_URL || "http://127.0.0.1:8766";
-const runId = process.env.CUTTAG_VIEWER_RUN || "run-70768d641c23";
+const runId = process.env.CUTTAG_VIEWER_RUN;
+if (!/^run-[0-9a-f]{12}$/.test(runId || "")) {
+  throw new Error("Set CUTTAG_VIEWER_RUN to an existing local comparison run.");
+}
 const detailUrl = `${origin}/#history/${runId}`;
 
 async function main() {

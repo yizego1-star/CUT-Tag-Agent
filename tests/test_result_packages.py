@@ -14,9 +14,8 @@ from unittest.mock import Mock
 
 from cuttag_web import hospital_pair_review
 from cuttag_web.downstream_results import DownstreamResults
-from cuttag_web.model import ModelClient
 from cuttag_web.package_intake import PackageIntake
-from cuttag_web.result_packages import PACKAGE_HOME, ResultPackage, TABLES, package_ids
+from cuttag_web.result_packages import PACKAGE_HOME, ResultPackage, TABLES, package_ids, peak_examples
 from cuttag_web.server import PAIR_CONTROL, PAIR_TARGET, PROJECT_ROOT, Workbench, handler_for
 
 
@@ -47,6 +46,20 @@ class ResultPackagesTest(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.folder = self.root / PACKAGE_HOME / 'independent-batch'
         self.folder.mkdir(parents=True)
+
+    def test_peak_shortcuts_use_real_overlaps_and_clip_to_the_reference(self):
+        old, new = self.folder / 'old.bed', self.folder / 'new.bed'
+        old.write_text('chr1 300 500\nchr1 310 320\nchr1 1000 1050\nchr1 0 10\n')
+        new.write_text('chr1 1040 1100\nchr1 500 520\nchr1 350 370\nchr1 0 10\n')
+        sizes = {'chr1': 1100}
+        examples = {row['kind']: row['locus'] for row in peak_examples(old, new, sizes)}
+        self.assertEqual(examples, {'added': 'chr1:301-720', 'same': 'chr1:1-210', 'changed': 'chr1:151-570',
+                                    'lost': 'chr1:111-520'})
+        self.assertEqual(peak_examples(old, old, sizes), [{'kind': 'same', 'locus': 'chr1:1-210'}])
+        old.write_text('')
+        new.write_text('chr1 1095 1100\n')
+        self.assertEqual(peak_examples(new, old, sizes), [{'kind': 'lost', 'locus': 'chr1:896-1100'}])
+        self.assertEqual(peak_examples(old, old, sizes), [])
 
     def table(self, name, rows, *extra):
         with (self.folder / name).open('w', encoding='utf-8', newline='') as stream:
@@ -121,7 +134,6 @@ class ResultPackagesTest(unittest.TestCase):
         package = ResultPackage(self.root, self.folder.name)
         workbench = Workbench(self.root)
         workbench.model = Mock()
-        workbench.model.result_package_review_allowed.return_value = False
         case = workbench.result_package_case(package, 'target-a')
         self.assertEqual(case['control_id'], 'matched-a')
         self.assertEqual(len(case['view']['tracks']), 4)
@@ -133,25 +145,6 @@ class ResultPackagesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '尚未登记'):
             workbench.create_result_package_review(self.folder.name, 'target-a')
         workbench.model.review_pair.assert_not_called()
-
-    def test_package_model_permission_binds_package_control_and_provider(self):
-        model = ModelClient(self.root)
-        config = {'CUTTAG_LLM_BASE_URL': 'https://model.example.test/v1', 'CUTTAG_LLM_MODEL': 'test-model'}
-        authorization = self.root / '.local' / 'result_package_review_authorization.json'
-        authorization.parent.mkdir()
-        self.assertFalse(model.result_package_review_allowed('batch-a', 'target-a', 'igg-a', config=config))
-        authorization.write_text(json.dumps({
-            'schema': hospital_pair_review.SCHEMA, 'source': 'explicit_user_reply',
-            'package_id': 'batch-a', 'sample_ids': ['target-a'], 'control_id': 'igg-a',
-            'base_url': config['CUTTAG_LLM_BASE_URL'], 'model': config['CUTTAG_LLM_MODEL'],
-            'allowed': sorted(hospital_pair_review.AUTH_GROUPS),
-        }))
-        self.assertTrue(model.result_package_review_allowed('batch-a', 'target-a', 'igg-a', config=config))
-        self.assertFalse(model.result_package_review_allowed('batch-b', 'target-a', 'igg-a', config=config))
-        self.assertFalse(model.result_package_review_allowed('batch-a', 'target-b', 'igg-a', config=config))
-        self.assertFalse(model.result_package_review_allowed('batch-a', 'target-a', 'igg-b', config=config))
-        other_provider = {**config, 'CUTTAG_LLM_MODEL': 'other-model'}
-        self.assertFalse(model.result_package_review_allowed('batch-a', 'target-a', 'igg-a', config=other_provider))
 
     def test_bad_counts_and_reference_block_a_model_summary(self):
         rows = self.pair_package('target-a', 'matched-a')
@@ -363,6 +356,8 @@ class ResultPackagesTest(unittest.TestCase):
         status, data = call(prefix + '/igv-view')
         self.assertEqual(status, 200)
         self.assertNotIn('/files/rerun.bed', data.decode())
+        self.assertEqual(json.loads(data)['comparison'], 'igg')
+        self.assertEqual(call(prefix + '/igv-view?comparison=rerun')[0], 404)
         self.assertEqual(call(prefix + '/record-return', '{}', headers)[0], 400)
         manifest = self.folder / 'run_manifest.tsv'
         manifest.write_text(manifest.read_text(encoding='utf-8').replace('\t0.005\t', '\t0.02\t'), encoding='utf-8')
@@ -373,6 +368,10 @@ class ResultPackagesTest(unittest.TestCase):
         self.assertTrue(case['rerun']['can_record'])
         self.assertEqual(case['rerun']['after']['igg']['frip'], .015)
         self.assertEqual(len(case['view']['tracks']), 5)
+        status, data = call(prefix + '/igv-view?comparison=rerun')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)['comparison'], 'rerun')
+        self.assertTrue(json.loads(data)['peak_examples'])
 
         status, data = call(prefix + '/record-return', '{}', headers)
         self.assertEqual(status, 200, data)
@@ -384,16 +383,14 @@ class ResultPackagesTest(unittest.TestCase):
         workbench.model.review_pair.assert_not_called()
 
     def test_http_review_reads_imported_numbers_and_pins_table_sources(self):
-        target, control = 'independent-target', 'independent-igg'
-        self.pair_package(target, control)
+        self.pair_package(PAIR_TARGET, PAIR_CONTROL)
         workbench = Workbench(self.root)
         model = workbench.model = Mock()
-        model.result_package_review_allowed.return_value = True
+        model.pair_review_allowed.return_value = True
         model.status.return_value = {'model_connected': True}
         requests = []
 
-        def substitute(payload, sent, *, result_package):
-            self.assertEqual(result_package, (self.folder.name, target, control))
+        def substitute(payload, sent):
             hospital_pair_review.validate_payload(payload)
             requests.append(payload)
             sent()
@@ -405,7 +402,7 @@ class ResultPackagesTest(unittest.TestCase):
         model.review_pair.side_effect = substitute
         call = self.serve(workbench)
 
-        prefix = f'/api/result-packages/{self.folder.name}/{target}'
+        prefix = f'/api/result-packages/{self.folder.name}/{PAIR_TARGET}'
         status, data = call(prefix + '/files/target.bw', headers={'Range': 'bytes=0-3'})
         self.assertEqual((status, data), (206, b'\x26\xfc\x8f\x88'))
         self.assertEqual(call(prefix + '/files/analysis.bam')[0], 404)
@@ -422,6 +419,19 @@ class ResultPackagesTest(unittest.TestCase):
         self.assertEqual(review['sent_summaries'][-1]['comparison']['target']['frip'], .031)
         row = review['evidence_sources']['comparison'][0]
         self.assertEqual((row['table'], row['line'], row['values']['overlapping_fragments']), ('peak_qc.tsv', 4, '31'))
-        self.assertNotIn(target, json.dumps(requests))
-        self.assertNotIn(control, json.dumps(requests))
+        self.assertNotIn(PAIR_TARGET, json.dumps(requests))
         self.assertEqual(review['full_pipeline_executions'], 0)
+
+        decision_path = f'/api/runs/{run_id}/review-decision'
+        headers = {'Content-Type': 'application/json'}
+        self.assertEqual(call(decision_path, '{"accept": "true"}', headers)[0], 400)
+        status, body = call(decision_path, '{"accept": true}', headers)
+        self.assertEqual(status, 200)
+        recorded = json.loads(body)
+        self.assertTrue(recorded['human_review']['accepted'])
+        self.assertEqual(recorded['status'], 'completed_review')
+        self.assertEqual(recorded['track_review'], review)
+        self.assertEqual(json.loads(call(decision_path, '{"accept": true}', headers)[1])['events'], recorded['events'])
+        self.assertEqual(call(decision_path, '{"accept": false}', headers)[0], 400)
+        self.assertEqual(Workbench(self.root).get_run(run_id)['human_review'], recorded['human_review'])
+        self.assertEqual(len(requests), 2)

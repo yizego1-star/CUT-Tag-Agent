@@ -71,8 +71,8 @@ def matched_inputs(root, sample):
     private = root / 'data/private' / sample
     support = root / 'data/support' / sample
     original = read_record(private / 'provenance/source_manifest.json')
-    supplement = read_record(support / 'provenance/spikein_sample_manifest.json')
-    matches = read_record(support / 'provenance/spikein_sample_match.json')
+    supplement = read_record(support / 'provenance/spikein_sample_manifest_2026-11-18.json')
+    matches = read_record(support / 'provenance/spikein_sample_match_2026-11-18.json')
     if any(item.get('sample_id') != sample for item in (original, supplement, matches)) or matches.get('status') != 'matched_historical_sample_files':
         raise ValueError('缺少当前样本的 spike-in 匹配记录')
     bam = private / 'processed' / (sample + '.hg38.dedup.bam')
@@ -102,13 +102,12 @@ def matched_inputs(root, sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('sample')
-    parser.add_argument('--no-matched-igg', action='store_true', help='仅在已核对没有匹配 IgG 时启用')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     base = root / 'outputs/spikein_runs'
     base.mkdir(exist_ok=True)
     folder = base / ('run-' + uuid.uuid4().hex[:12])
-    record = run_tracks(args.sample, folder, matched_inputs(root, args.sample), no_matched_igg=args.no_matched_igg)
+    record = run_tracks(args.sample, folder, matched_inputs(root, args.sample))
     return int(record['status'] != 'completed_spikein')
 
 
@@ -117,7 +116,7 @@ def cancel_tracks(run_id):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
 
 
-def run_tracks(sample, folder, inputs, *, compare=False, no_matched_igg=False, cancelled=lambda: False):
+def run_tracks(sample, folder, inputs, *, compare=False, cancelled=lambda: False):
     bam, bai, bed, chroms, count, factor, human = inputs
     if shutil.disk_usage(folder.parent).free < RESUME_START_FREE:
         raise ValueError('生成轨道前需要至少 60 GB 空闲空间')
@@ -133,7 +132,7 @@ def run_tracks(sample, folder, inputs, *, compare=False, no_matched_igg=False, c
               'name': 'Spike-in 轨道 · 历史配套 BAM', 'created_at': stamp(), 'status': 'failed', 'artifacts': [],
               'actual_model_requests': 0, 'human_fragments': human,
               'spikein_fragments': count, 'scale_factor': factor, 'scale_numerator': 10000}
-    if not compare and no_matched_igg:
+    if not compare:
         record['matched_igg'] = False
     bind = lambda path, target, access='': ['--mount', 'type=bind,src=' + str(path) + ',dst=' + target + access]
     argv = ['docker', 'run', '--rm', '--pull', 'never', '--name', name, '--network', 'none', '--read-only',
@@ -180,7 +179,7 @@ def run_tracks(sample, folder, inputs, *, compare=False, no_matched_igg=False, c
                 f'# Spike-in 单样本轨道\n\n真实本地计算。使用同轮历史去重人源 BAM 和已核对的 spike-in 片段表。\n\n'
                 f'- {count:,} 个历史 spike-in 片段；缩放系数 10000 / {count} = {factor:.12g}。\n'
                 '- 10 bp 全基因组轨道，只应用 spike-in 系数。原 CPM 结果保留。\n'
-                '- 本次轨道计算未执行有 IgG 对照的找峰。\n'
+                '- 当前样本没有匹配的 IgG 对照；未执行有对照的找峰。\n'
                 '- 未调用模型；这次按可追溯的历史做法重算轨道，不判断实验合格或跨样本可比性。\n', encoding='utf-8')
             names.append('report.md')
         record['artifacts'] = [{'name': n, 'bytes': (folder / n).stat().st_size, 'sha256': sha256(folder / n)}

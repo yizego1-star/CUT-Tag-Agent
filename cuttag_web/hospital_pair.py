@@ -1,16 +1,32 @@
 """Verified local evidence for the registered target/IgG analysis."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from .hospital_pair_review import validate_igv
 from .pipeline import MIMES
 
 
-TARGET = "paired-target"
-CONTROL = "paired-igg"
+def legacy_pair_settings():
+    """Locate an optional historical local case without publishing its identifiers."""
+    root = Path(__file__).resolve().parents[1]
+    defaults = ('local-target', 'local-igg', Path('data/support/local-intake'), Path('data/support/shared-reference'))
+    try:
+        settings = json.loads((root / '.local/legacy_pair.json').read_text(encoding='utf-8'))
+        target, control = (settings[key] for key in ('target', 'control'))
+        intake, reference = (Path(settings[key]) for key in ('intake', 'reference'))
+        if (target != control and all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,119}', x) for x in (target, control))
+                and all(p.parts[:2] == ('data', 'support') and '..' not in p.parts for p in (intake, reference))):
+            return target, control, intake, reference
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return defaults
+
+
+TARGET, CONTROL, INTAKE_PATH, REFERENCE_PATH = legacy_pair_settings()
 CASE_PATH = Path("outputs/hospital_pair") / TARGET
-SOURCE_PATH = Path("data/support/paired-case/inputs")
+SOURCE_PATH = INTAKE_PATH / 'paired_batch2'
 SAMPLES = {"target": TARGET, "igg": CONTROL}
 ARTIFACTS = {
     "target-cpm.bw": ("target", "coverage.cpm.bw"),
@@ -50,7 +66,7 @@ class HospitalPair:
     def evidence(self):
         source = read(self.folder / "source-materials.json")
         computed = read(self.folder / "full/agent-evidence.json")
-        spike = read(self.folder / "spikein-context.json")
+        spike = read(self.folder / "spikein-context-2026-11-26.json")
         confirmed = spike["actual_experiment_report"]
         if ({role: sample["sample_id"] for role, sample in source["samples"].items()} != SAMPLES
                 or set(spike["samples"]) != set(SAMPLES.values()) or confirmed["applies_to_both_samples"] is not True
@@ -98,7 +114,7 @@ class HospitalPair:
     def igv_screen(self, peak_counts, recipe):
         _, receipt, folder = recipe
         manual = None
-        record_path = self.folder / "igv-review/agent-igv-screen.json"
+        record_path = self.folder / "igv-review-2026-11-26/agent-igv-screen.json"
         if record_path.is_file():
             record = read(record_path)
             if record["status"] == "exploratory_reviewed" and record["inputs"] == receipt["files"]:
@@ -171,13 +187,13 @@ class HospitalPair:
         return {
             "id": TARGET,
             "label": TARGET,
-            "input_kind": "两份已过滤 BAM · 全基因组下游分析已完成",
+            "input_kind": "两份院方过滤 BAM · 全基因组下游分析已完成",
             "report_available": False,
             "files": files,
             "total_bytes": sum(item["bytes"] for item in files),
             "pair": {
                 "control_id": CONTROL,
-                "control_source": "本地登记的匹配对照记录",
+                "control_source": "院方脚本配对记录及批次汇报",
                 "artifacts": names,
                 "peak_settings": comparison["settings"],
                 "peak_counts": comparison["peak_counts"],

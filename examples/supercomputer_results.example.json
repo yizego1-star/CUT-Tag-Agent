@@ -1,0 +1,24 @@
+{
+  "directory": "/shared/cuttag/demo_project/results",
+  "additional_deliveries": [],
+  "rerun": {
+    "directory": "/shared/cuttag/demo_project_agent_reruns",
+    "source_job": "100",
+    "partition": "example",
+    "cpus": 24,
+    "memory": "64G",
+    "time": "18:00:00"
+  },
+  "first_pass": {
+    "source_job": "100",
+    "control_id": "demo-igg",
+    "reference": "hg38_noalt",
+    "data": "/shared/cuttag/inputs/demo/fastq",
+    "index": "/shared/cuttag/reference/demo/hg38_noalt",
+    "gtf": "/shared/cuttag/reference/demo/genes.gtf.gz",
+    "batch": "demo-batch"
+  },
+  "samples": [
+    {"sample_id": "demo-target"}
+  ]
+}

@@ -1,4 +1,4 @@
-"""Build a local paired CUT&Tag case from verified target and IgG BAMs."""
+"""Build a local development case from the verified 261023 target and IgG BAMs."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -11,14 +11,14 @@ import subprocess
 import time
 from uuid import uuid4
 
+from cuttag_web.hospital_pair import CASE_PATH, INTAKE_PATH, REFERENCE_PATH, SAMPLES
 from cuttag_web.pipeline import RESUME_IMAGE
 
 
 ROOT = Path(__file__).resolve().parent.parent
-INTAKE = ROOT / 'data/support/paired-case'
-REFERENCE = ROOT / 'data/support/shared-reference'
-OUTPUT = ROOT / 'outputs/hospital_pair/paired-target'
-SAMPLES = {'target': 'paired-target', 'igg': 'paired-igg'}
+INTAKE = ROOT / INTAKE_PATH
+REFERENCE = ROOT / REFERENCE_PATH
+OUTPUT = ROOT / CASE_PATH
 PILOT_REGION = 'chr1:1000001-2000000'  # samtools uses 1-based inclusive coordinates
 TRACK_REGION = 'chr1:1000000:2000000'
 REF_FILES = ('reference/hg38/hg38.bam-compatible.chrom.sizes',
@@ -55,14 +55,14 @@ def inventory():
     checks = load(local_path(provenance / 'paired_material_validation.json'))
     records = load(local_path(provenance / 'paired_download_manifest.json'))['files']
     context = load(local_path(provenance / 'experiment_context_evidence.json'))
-    if (pair['target'], pair['control']) != tuple(SAMPLES.values()) or not pair['matched_control_confirmed']:
-        raise ValueError('本地登记的对照关系与本案例不一致')
+    if (pair['target'], pair['control']) != tuple(SAMPLES.values()) or not pair['source_script_mapping_found']:
+        raise ValueError('院内源记录的对照关系与本案例不一致')
     if checks['status'] != 'passed':
-        raise ValueError('配对数据包没有通过已有基础校验')
+        raise ValueError('院内数据包没有通过已有基础校验')
     by_sample = {row['sample']: row for row in pair['samples']}
     samples = {}
     for role, sample in SAMPLES.items():
-        prefix = f'inputs/{sample}/'
+        prefix = f'paired_batch2/{sample}/'
         items = {}
         for row in records:
             name = row['local_relative_path']
@@ -71,7 +71,7 @@ def inventory():
             path = INTAKE / name
             identity = file_identity(path)
             if identity['bytes'] != row['actual_bytes'] or row['status'] != 'downloaded':
-                raise ValueError(f'配对材料和已校验清单不一致 {path}')
+                raise ValueError(f'院内材料和已校验清单不一致 {path}')
             items[str(path.relative_to(ROOT))] = {**identity, 'recorded_sha256': row['sha256']}
         historical = by_sample[sample]
         samples[role] = {'sample_id': sample, 'input_stage': 'historical_filtered_bam', 'materials': items,
@@ -79,10 +79,10 @@ def inventory():
                          'historical_spikein': historical['summary']}
     return {
         'status': 'source_materials_verified',
-        'scope': 'local_paired_case',
+        'scope': 'local_hospital_pair',
         'reference': {name: file_identity(REFERENCE / name) for name in REF_FILES},
         'samples': samples,
-        'control_assignment': 'local_pair_record',
+        'control_assignment': 'hospital_source_script_line_64_and_PPT_slide_3',
         'peak_mode': 'exploratory_narrow',
         'unconfirmed': ['exact_mark_and_antibody', 'biological_replicates', 'spikein_dose_and_addition_stage',
                         'biological_control_signoff', 'manual_igv_review'],
@@ -169,7 +169,7 @@ def stop_container(name):
 
 def source_mounts():
     for role, sample in SAMPLES.items():
-        bam = INTAKE / f'inputs/{sample}/bam/{sample}.hg38.filtered.bam'
+        bam = INTAKE / f'paired_batch2/{sample}/bam/{sample}.hg38.filtered.bam'
         yield local_path(bam), f'/alignments/{role}.bam'
         yield local_path(bam.with_suffix('.bam.bai')), f'/alignments/{role}.bam.bai'
 

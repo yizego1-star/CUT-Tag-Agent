@@ -23,37 +23,50 @@
     </aside>
     <main id="main-content" tabindex="-1">
       <section class="view" id="view-workspace" aria-labelledby="workspace-heading">
-        <div class="page-heading"><h1 id="workspace-heading">分析工作台</h1><button class="text-button" data-go="samples">打开样本库</button></div>
-        <div id="workspace-advice" hidden></div>
+        <div class="page-heading"><h1 id="workspace-heading">分析工作台</h1><button class="button secondary" data-go="result-packages">导入计算结果</button></div>
         <div class="workspace-layout">
           <section class="task-section" id="workspace-task-panel" aria-labelledby="task-heading">
-            <h2 id="task-heading">创建任务</h2>
-            <form id="task-form">
-              <div class="field"><label for="sample-select">本地样本</label><select id="sample-select" required aria-describedby="selected-sample-summary"><option value="">正在读取样本…</option></select><p class="field-help" id="selected-sample-summary"></p></div>
-              <details id="analysis-options" class="analysis-options">
-                <summary>其他分析选项</summary>
-                <div class="field"><label for="run-mode">分析任务</label><select id="run-mode" aria-describedby="input-note"><option value="review" selected>已有结果 · Agent 复核</option><option value="paired_agent" hidden disabled>配对样本 Agent</option><option value="pipeline">原始双端 FASTQ · 分析并复核</option><option value="normalization">预设 · CPM 与 Spike-in 标准化</option><option value="igg">预设 · IgG 对照检查</option></select></div>
-                <div class="field"><label for="task-name">任务名称</label><input id="task-name" maxlength="80" value="单样本分析 · Agent" required autocomplete="off"></div>
-              </details>
-              <p class="field-help" id="input-note"></p>
-              <div class="form-actions"><button class="button primary" id="start-demo" type="submit" disabled>开始复核</button></div>
-              <p class="inline-error" id="form-error" role="alert"></p>
-            </form>
-            <section id="workspace-results" class="workspace-results" aria-labelledby="workspace-results-heading" hidden>
-              <h2 id="workspace-results-heading">已有结果</h2><ul id="workspace-results-list"></ul>
-            </section>
+            <h2 id="task-heading"><label for="sample-select">选择样本</label></h2>
+            <select id="sample-select"><option value="">正在读取样本…</option></select>
           </section>
           <div class="workspace-divider" id="workspace-divider" role="separator" tabindex="0" aria-orientation="vertical"
-            aria-label="调整任务栏和结果栏宽度" aria-controls="workspace-task-panel" aria-valuemin="236" aria-valuemax="450" aria-valuenow="316"></div>
+            aria-label="调整样本栏和记录栏宽度" aria-controls="workspace-task-panel" aria-valuemin="236" aria-valuemax="450" aria-valuenow="256"></div>
           <section class="run-section" id="current-run-panel" aria-labelledby="run-heading">
             <div class="section-heading"><h2 id="run-heading">当前记录</h2><div class="section-actions">
               <span class="status" id="current-run-label"></span>
+              <a class="button primary" id="workspace-rerun-results" title="查看重跑前后对比" hidden>查看结果</a>
               <button class="text-button" id="widen-results" type="button" aria-controls="current-run-panel" aria-pressed="false" hidden>加宽结果</button>
             </div></div>
-            <div class="empty-state" id="run-empty"><h3>暂无运行记录</h3><p>创建任务后可查看步骤、结果和结束状态。</p></div>
-            <div id="run-content" hidden></div>
+            <p id="workspace-status" role="status">正在读取样本…</p>
+            <div id="workspace-context" hidden></div>
+            <section class="workspace-stage" id="workspace-review" aria-labelledby="workspace-review-heading" hidden>
+              <div class="workspace-stage-heading"><h3 id="workspace-review-heading" tabindex="-1">模型复核</h3>
+                <div class="section-actions">
+                  <button class="button secondary" id="request-parameter-trial" type="submit" form="task-form" hidden>让模型建议试算参数</button>
+                  <button class="button primary" id="start-demo" type="submit" form="task-form" disabled>启动模型复核</button>
+                </div>
+              </div>
+              <form id="task-form">
+                <details id="analysis-options" class="analysis-options">
+                  <summary>其他分析选项</summary>
+                  <div class="field"><label for="run-mode">分析任务</label><select id="run-mode"><option value="review" selected>已有结果 · 模型复核</option><option value="paired_agent" hidden disabled>配对样本 Agent</option><option value="pipeline">原始双端 FASTQ · 分析并复核</option><option value="normalization">预设 · CPM 与 Spike-in 标准化</option><option value="igg">预设 · IgG 对照检查</option></select></div>
+                  <div class="field"><label for="task-name">任务名称</label><input id="task-name" maxlength="80" value="单样本分析 · Agent" required autocomplete="off"></div>
+                </details>
+                <p id="input-note" role="status"></p>
+                <p class="inline-error" id="form-error" role="alert"></p>
+              </form>
+              <div id="run-content" hidden></div>
+            </section>
           </section>
         </div>
+      </section>
+      <section class="view" id="view-rerun-results" aria-labelledby="rerun-results-heading" hidden>
+        <div class="page-heading rerun-page-heading">
+          <div><h1 id="rerun-results-heading" tabindex="-1">重跑前后对比</h1><p id="rerun-results-sample" hidden></p></div>
+          <a class="button secondary" id="rerun-results-back" href="#workspace">返回当前记录</a>
+        </div>
+        <p id="rerun-results-status" role="status"></p>
+        <div id="rerun-results-content"></div>
       </section>
       <section class="view" id="view-samples" aria-labelledby="samples-heading" hidden>
         <div class="page-heading"><h1 id="samples-heading">样本库</h1><button class="button secondary" type="button" data-go="result-packages">导入计算结果</button></div>
@@ -61,9 +74,51 @@
       </section>
       <section class="view" id="view-result-packages" aria-labelledby="packages-heading" hidden>
         <div class="page-heading"><h1 id="packages-heading">导入计算结果</h1><button class="text-button" type="button" data-go="samples">返回样本库</button></div>
-        <section class="library-section" aria-label="本地结果包">
-          <p class="field-help">把计算同学交回的文件夹放在项目的 <code>data/result_packages/</code> 下。</p>
-          <button class="button secondary" type="button" id="refresh-result-packages">检查结果包</button>
+        <section class="library-section" id="supercomputer-access" aria-labelledby="supercomputer-access-heading">
+          <div class="library-section-heading">
+            <h2 id="supercomputer-access-heading">超算连接</h2>
+            <div class="section-actions">
+              <span class="status" id="supercomputer-connection" role="status">正在检查超算连接…</span>
+              <button class="button secondary" type="button" id="sync-supercomputer-results" disabled>刷新同步</button>
+            </div>
+          </div>
+          <p id="supercomputer-ssh-account" class="ssh-account"></p>
+          <p id="supercomputer-delivery-directory" class="ssh-account" role="status"></p>
+          <div class="ssh-form-actions" id="first-pass-login" hidden>
+            <p id="first-pass-login-message" role="status"></p>
+            <button class="text-button" id="cancel-first-pass" type="button">取消首算</button>
+          </div>
+          <form id="supercomputer-ssh-form" class="ssh-form" method="post" autocomplete="off">
+            <label for="supercomputer-ssh-config">SSH 配置</label>
+            <textarea id="supercomputer-ssh-config" rows="4" maxlength="2000" required spellcheck="false" autocapitalize="none">Host cuttag
+    HostName
+    User
+    Port 22</textarea>
+            <div class="ssh-form-actions">
+              <button class="button primary" id="supercomputer-ssh-start" type="submit">连接 SSH</button>
+              <button class="button secondary" id="supercomputer-ssh-save" type="button">保存配置</button>
+              <button class="button secondary" id="supercomputer-ssh-disconnect" type="button" hidden>断开 SSH</button>
+              <button class="button secondary" id="supercomputer-ssh-cancel" type="button" hidden>取消登录</button>
+            </div>
+          </form>
+          <form id="supercomputer-ssh-challenge" class="ssh-form" method="post" autocomplete="off" hidden>
+            <label id="supercomputer-ssh-prompt" for="supercomputer-ssh-response"></label>
+            <div class="ssh-form-row">
+              <input id="supercomputer-ssh-response" type="password" maxlength="1024" required autocomplete="off" spellcheck="false">
+              <button class="button primary" id="supercomputer-ssh-send" type="submit">提交验证</button>
+            </div>
+          </form>
+          <p id="supercomputer-ssh-feedback" class="ssh-account" role="status"></p>
+          <p id="supercomputer-ssh-message" class="inline-error" role="status"></p>
+          <p id="supercomputer-ssh-error" class="inline-error" role="alert"></p>
+          <p id="supercomputer-sync-status" class="field-help" role="status"></p>
+          <a class="settings-import-link" id="settings-import-packages" href="#result-packages" hidden>导入计算结果</a>
+        </section>
+        <section class="library-section" id="remote-packages-section" aria-label="已登记的结果包">
+          <div class="library-section-heading">
+            <h2>已登记的结果包</h2>
+            <button class="button secondary" type="button" id="refresh-result-packages">重新读取</button>
+          </div>
           <p id="result-package-status" class="field-help" role="status"></p>
           <div id="result-package-content"></div>
         </section>
@@ -82,7 +137,32 @@
       </section>
       <section class="view" id="view-settings" aria-labelledby="settings-heading" hidden>
         <div class="page-heading"><h1 id="settings-heading">接入设置</h1></div>
-        <div id="settings-content"><p class="muted">正在读取配置…</p></div>
+        <div class="settings-layout" id="settings-content">
+          <section class="settings-panel" aria-labelledby="model-service-heading">
+            <div class="library-section-heading">
+              <h2 id="model-service-heading">模型服务</h2>
+              <span class="status" id="model-connection-status">正在读取配置…</span>
+            </div>
+            <dl class="settings-rows">
+              <div><dt>当前模型</dt><dd id="settings-model-name">—</dd></div>
+              <div><dt>API Key</dt><dd id="settings-model-key">—</dd></div>
+            </dl>
+            <button class="button secondary" type="button" data-test-model disabled>测试模型</button>
+            <p id="model-test-result" role="status" hidden></p>
+            <details>
+              <summary>配置说明</summary>
+              <p>模型地址、名称和 API Key 在本机私有 <code>.env</code> 中配置。连接测试使用固定的合成摘要。</p>
+            </details>
+          </section>
+        </div>
+        <details class="settings-tools">
+          <summary>本地分析工具</summary>
+          <dl class="settings-rows">
+            <div><dt>FASTQ 分析</dt><dd id="settings-pipeline">—</dd></div>
+            <div><dt>bamCoverage</dt><dd id="settings-coverage">—</dd></div>
+            <div><dt>SAMtools</dt><dd id="settings-samtools">—</dd></div>
+          </dl>
+        </details>
       </section>
     </main>
   </div>
@@ -124,5 +204,56 @@
     <div class="result-viewer-body" id="result-viewer-body" tabindex="0" aria-label="查看内容"></div>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <dialog class="sample-context" id="sample-context" aria-labelledby="sample-context-title">
+    <header class="library-section-heading sample-context-header">
+      <div>
+        <h2 id="sample-context-title">核对实验信息</h2>
+        <p class="field-help" id="sample-context-sample"></p>
+      </div>
+      <button class="button secondary" id="sample-context-close" type="button" autofocus>关闭</button>
+    </header>
+    <form id="sample-context-form">
+      <div class="sample-context-body">
+        <fieldset id="sample-context-fields" disabled>
+          <section class="sample-context-checks" aria-labelledby="sample-context-checks-title">
+            <h3 id="sample-context-checks-title">勾选已核对的事项</h3>
+            <div class="sample-context-checklist">
+              <label><input type="checkbox" name="confirmed" value="target_antibody">靶点与抗体</label>
+              <label><input type="checkbox" name="confirmed" value="biological_replicates">分组与独立重复</label>
+              <label><input type="checkbox" name="confirmed" value="control_design">实验对照设计</label>
+              <label><input type="checkbox" name="confirmed" value="igv_review">IGV 轨道已查看</label>
+              <label><input type="checkbox" name="confirmed" value="spikein_quantitation">Spike-in 定量口径</label>
+            </div>
+            <p class="field-help">模型结合这些核对状态和已有统计给出建议。</p>
+          </section>
+          <section aria-labelledby="sample-context-values-title">
+            <h3 id="sample-context-values-title">补充或纠正记录</h3>
+            <div class="sample-context-fields">
+              <label>细胞或组织来源<input name="cell_type" maxlength="120"><small data-context-source="cell_type" hidden></small></label>
+              <label>靶点或组蛋白修饰<input name="target" maxlength="120"><small data-context-source="target" hidden></small></label>
+              <label>抗体与货号<input name="antibody" maxlength="160"><small data-context-source="antibody" hidden></small></label>
+              <label>处理条件 / 分组<input name="condition" maxlength="160"><small data-context-source="condition" hidden></small></label>
+              <label>原始样本 / 独立重复编号<input name="biological_replicate" maxlength="120"><small data-context-source="biological_replicate" hidden></small></label>
+              <label class="sample-context-notes">实验备注<textarea name="notes" rows="3" maxlength="1600"></textarea></label>
+            </div>
+          </section>
+          <section class="sample-context-evidence" aria-labelledby="sample-context-evidence-title">
+            <h3 id="sample-context-evidence-title">实验图像</h3>
+            <label for="sample-context-image-input">添加截图或照片</label>
+            <input type="file" id="sample-context-image-input" accept="image/png,image/jpeg,image/webp" multiple>
+            <p class="field-help">支持 PNG、JPEG、WebP，最多 4 张，总计 8 MB。图片和补录原文保存在本机。</p>
+            <div class="sample-context-images" id="sample-context-images"></div>
+          </section>
+        </fieldset>
+      </div>
+      <footer class="sample-context-footer">
+        <p id="sample-context-status" role="status"></p>
+        <div class="section-actions">
+          <button class="button secondary" id="sample-context-save" type="submit" disabled>保存核对</button>
+          <button class="button primary" id="sample-context-review" type="submit" hidden disabled>保存并复核</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
 </body>
 </html>

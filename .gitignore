@@ -1,17 +1,15 @@
-# Credentials, local authorization and settings
+# 仅供本地使用的凭据、数据与清单。
 .env
 .env.*
 !.env.example
 .local/
 .h9-linux/
 .venv/
-
-# Local inputs, reports, and generated artifacts
-/data/
-/outputs/
 /planning/
-/PROJECT_HANDOFF.md
 /AGENTS.md
+/PROJECT_HANDOFF.md
+data/
+outputs/
 *.fastq
 *.fastq.gz
 *.fq
@@ -34,15 +32,17 @@
 *.bt2
 *.bt2l
 *.log
-
-# Tiny synthetic tracks and peaks for the clean-clone demo
 !/examples/synthetic-demo/target.bw
 !/examples/synthetic-demo/igg.bw
 !/examples/synthetic-demo/baseline.bed
 !/examples/synthetic-demo/with-igg.bed
-
-# Development caches
 __pycache__/
 *.py[cod]
 node_modules/
 .DS_Store
+/tools/bootstrap_h9_linux.py
+/tools/h100-job.sh
+/tools/h9_h100.py
+/tools/h9_h100_return.py
+/tools/terminal_handoff.sh
+/tests/browser_*.cjs

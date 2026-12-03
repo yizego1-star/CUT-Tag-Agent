@@ -1,5 +1,6 @@
 """Local API checks with synthetic reports; never change the development sample."""
 from contextlib import redirect_stderr
+import fcntl
 import http.client
 import io
 import json
@@ -75,6 +76,18 @@ class WorkbenchTest(unittest.TestCase):
             time.sleep(.01)
         self.fail("Demo did not finish")
 
+    def test_ssh_login_only_accepts_the_current_browser_origin(self):
+        path = "/api/supercomputer-results/ssh/connect"
+        payload = {"command": "ssh cuttag"}
+        correct = f"http://127.0.0.1:{self.server.server_port}"
+        other = f"http://localhost:{self.server.server_port}"
+        with patch.object(self.workbench.supercomputer_login, 'start', return_value={'phase': 'connecting'}) as start:
+            self.assertEqual(self.request(path, payload)[0], 403)
+            self.assertEqual(self.request(path, payload, origin=other)[0], 403)
+            start.assert_not_called()
+            self.assertEqual(self.request(path, payload, origin=correct)[0], 200)
+            start.assert_called_once_with('ssh cuttag')
+
     def test_reports_and_configuration_do_not_expose_secrets(self):
         status, _, body = self.request("/api/samples")
         self.assertEqual(status, 200)
@@ -91,6 +104,7 @@ class WorkbenchTest(unittest.TestCase):
         port = self.server.server_port
         stderr = io.StringIO()
         with patch("sys.argv", ["app.py", "--port", str(port)]), \
+                patch.object(web_server, "PROJECT_ROOT", self.root), \
                 patch.object(web_server, "Workbench") as restore, redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as caught:
                 web_server.main()
@@ -98,6 +112,23 @@ class WorkbenchTest(unittest.TestCase):
         self.assertIn(f"端口 {port} 已占用", stderr.getvalue())
         restore.assert_not_called()
         self.assertEqual(self.request("/api/runs")[0], 200)
+
+    def test_startup_on_another_port_cannot_restore_the_same_workspace(self):
+        lock_path = self.root / '.local/workbench.lock'
+        lock_path.parent.mkdir(exist_ok=True)
+        with lock_path.open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock.write(str(self.server.server_port))
+            lock.flush()
+            stderr = io.StringIO()
+            with patch('sys.argv', ['app.py', '--port', '0']), \
+                    patch.object(web_server, 'PROJECT_ROOT', self.root.resolve()), \
+                    patch.object(web_server, 'Workbench') as restore, redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as caught:
+                    web_server.main()
+            self.assertEqual(caught.exception.code, 1)
+            self.assertIn(f'http://127.0.0.1:{self.server.server_port}/#workspace', stderr.getvalue())
+            restore.assert_not_called()
 
     def test_private_files_are_not_web_assets(self):
         for path in ("/.env", "/data/private/example/qc/fastp.json", "/../AGENTS.md", "/%2e%2e/.env"):

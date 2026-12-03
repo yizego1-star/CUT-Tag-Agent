@@ -1,0 +1,332 @@
+"""Submit an accepted peak adjustment and register the verified Slurm results."""
+import base64
+import csv
+import hashlib
+import json
+import math
+import re
+import shlex
+import subprocess
+import tempfile
+from pathlib import Path, PurePosixPath
+
+from . import hospital_pair_review as review
+from .package_intake import software_versions
+from .pipeline import sha256
+from .result_packages import IDENTIFIER, chrom_sizes, peak_bed
+from .supercomputer_files import REMOTE_INDEX, RemoteDirectory, RemoteFile, read_config, read_index, task_directory
+from .supercomputer_results import DISPLAY_LIMIT, TABLE_LIMIT, SupercomputerResults, relative_path
+
+
+RUN_ID = r'run-[0-9a-f]{12}'
+FILE_TYPES = {'rerun.bed': 'text/tab-separated-values', 'peak_qc.tsv': 'text/tab-separated-values',
+              'receipt.json': 'application/json', 'macs3.log': 'text/plain'}
+OUTPUT = Path('outputs/supercomputer_reruns')
+
+
+class ConnectionUnavailable(Exception):
+    """Reconnect and retry the same run ID."""
+
+
+def profile(root):
+    config = read_config(root)
+    settings = config.get('rerun', {})
+    if (not task_directory(config)
+            or not re.fullmatch(IDENTIFIER, settings.get('partition', ''))
+            or type(settings.get('cpus')) is not int or not 1 <= settings['cpus'] <= 256
+            or not re.fullmatch(r'[1-9]\d{0,3}G', settings.get('memory', ''))
+            or not re.fullmatch(r'\d{1,2}:[0-5]\d:[0-5]\d', settings.get('time', ''))
+            or not re.fullmatch(r'[1-9]\d*', settings.get('source_job', ''))):
+        raise ValueError('本机未配置与首包一致的独立 Slurm 重算目录和资源')
+    source = config['directory']
+    return {**settings, 'project': str(PurePosixPath(source).parent), 'source': source}
+
+
+def package_profile(package):
+    settings = profile(package.root)
+    if package.supercomputer.get('storage') == 'remote':
+        remote = RemoteDirectory.from_record(package.root, package.supercomputer)
+        first_pass = package.supercomputer.get('first_pass_run', '')
+        expected = f"{settings['directory']}/{first_pass}/results" if first_pass else settings['source']
+        if remote.directory != expected:
+            raise ValueError('结果来源与当前超算计算目录不一致，请核对接入设置。')
+    return settings
+
+
+def eligible(package, case):
+    if not package.from_supercomputer or not case.get('summary') or case['summary']['settings']['peak_mode'] != 'narrow':
+        return False
+    try:
+        package_profile(package)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    versions = software_versions(package, case['sample_id'])
+    return (all({'bam', 'fragments'} <= set(package.retained_kinds(sid)) for sid in (case['sample_id'], case['control_id']))
+            and bool(versions.get('MACS3') and versions.get('BEDTools')))
+
+
+def confirmed_plan(package, case, run):
+    evidence = run['track_review']['evidence']
+    if (not eligible(package, case) or case['summary'] != evidence or run['result_package'] != package.id
+            or case['sample_id'] != run['sample_id'] or not re.fullmatch(RUN_ID, run['id'])):
+        raise ValueError('待重算的首包、样本或复核统计已发生变化')
+    advice = review.validate_decision(run['track_review']['answer']['decision'], evidence, adaptive=True)
+    if advice['action'] != 'tune_igg_qvalue':
+        raise ValueError('当前复核没有具体的找峰调参建议')
+    old = evidence['comparison']
+    before = {key: old[key] for key in ('peak_count', 'target', 'igg')}
+    versions = software_versions(package, case['sample_id'])
+    first_pass = package.supercomputer.get('first_pass_run', '')
+    return {'run_id': run['id'], 'package_id': package.id, 'target': case['sample_id'], 'control': case['control_id'],
+            'reference': case['reference'], 'source_digest': package.supercomputer['digest'],
+            'folder': package.supercomputer.get('folder', ''), 'qvalue': advice['qvalue'],
+            'first_pass_run': first_pass,
+            'before': {**before, 'qvalue': evidence['settings']['qvalue']},
+            'versions': {'macs3': versions['MACS3'], 'bedtools': versions['BEDTools']}, 'slurm': package_profile(package)}
+
+
+# Record intent before sbatch. If SSH drops, recover the same named job from
+# Slurm or the worker's receipt instead of issuing a second submission.
+SUBMIT = r'''
+set -euo pipefail
+umask 077
+src=$PWD
+account=$(realpath -e -- "$HOME")
+configured_path() {
+    case $1 in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$account" "$1" ;;
+    esac
+}
+expected=$(configured_path "$1")
+[[ $src == "$expected" ]]
+project=$(configured_path "$2")
+[[ $project == "$(realpath -e -- "$project")" ]]
+dest="$(dirname -- "$project")/$(basename -- "$project")_agent_reruns"
+[[ $dest == "$(configured_path "$3")" && ! -L $dest ]]
+mkdir -p -- "$dest"
+run=$4
+dir="$dest/$run"
+[[ ! -L $dir ]]
+mkdir -p -- "$dir"
+cd -P -- "$dir"
+[[ $PWD == "$dir" ]]
+exec 9>submit.lock
+flock -x 9
+if [[ -f plan.json ]]; then
+    printf '%s' "$5" | base64 -d | cmp -s - plan.json
+else
+    printf '%s' "$5" | base64 -d > plan.incoming
+    mv plan.incoming plan.json
+fi
+if [[ -s job.id ]]; then cat >/dev/null; cat job.id; exit 0; fi
+if [[ -e submit.intent ]]; then
+    cat >/dev/null
+    id=$(squeue -h -u "$(id -un)" -n "$run" -o '%A' | head -n 1)
+    if [[ -z $id ]]; then
+        id=$(sacct -nX -P -u "$(id -un)" -S "$(date -r submit.intent +%F)" --name "$run" -o JobID,JobName |
+             awk -F'|' -v name="$run" '$2 == name && $1 ~ /^[0-9]+$/ {print $1;exit}')
+    fi
+    if [[ -z $id && -s worker.job ]]; then read -r id < worker.job; fi
+    if [[ ! $id =~ ^[0-9]+$ ]]; then echo RECOVERING; exit 0; fi
+else
+    cat > worker.incoming
+    mv worker.incoming worker.py
+    printf -v command 'printf "%%s\\n" "$SLURM_JOB_ID" > worker.job; exec %q -B %q %q %q' \
+        "$project/software/envs/analysis/bin/python" "$dir/worker.py" "$src" "$project/software/envs/analysis"
+    touch submit.intent
+    if ! id=$(sbatch --parsable --job-name="$run" --partition="$6" --nodes=1 --ntasks=1 --cpus-per-task="$7" \
+            --mem="$8" --time="$9" --chdir="$dir" --output="$dir/slurm-%j.log" --error="$dir/slurm-%j.log" --wrap="$command"); then
+        mv submit.intent submit.rejected
+        exit 1
+    fi
+    id=${id%%;*}
+fi
+[[ $id =~ ^[0-9]+$ ]]
+printf '%s\n' "$id" > job.tmp
+mv job.tmp job.id
+cat job.id
+'''
+
+
+class SlurmRerun:
+    def __init__(self, root, plan, *, ssh_identity=None):
+        self.plan = plan
+        self.root = root
+        if not re.fullmatch(RUN_ID, plan['run_id']) or profile(root) != plan['slurm']:
+            raise ValueError('超算任务配置与确认记录不一致')
+        self.remote = SupercomputerResults(root, plan['folder'])
+        first_pass_run = plan.get('first_pass_run')
+        if first_pass_run:
+            if not re.fullmatch(RUN_ID, first_pass_run) or plan['folder'] or first_pass_run == plan['run_id']:
+                raise ValueError('超算首轮输入目录与重算记录不一致')
+            self.remote.directory = f"{plan['slurm']['directory']}/{first_pass_run}/results"
+        if ssh_identity is not None and self.remote.identity != ssh_identity:
+            raise ValueError('SSH 连接配置与确认重算时不一致，请检查原连接。')
+        self.directory = f"{plan['slurm']['directory']}/{plan['run_id']}"
+
+    def ssh(self, fragment, arguments, *, data=None, stream=None, timeout=35):
+        cmd = self.remote.command(shlex.join(['bash', '-c', fragment, 'cuttag-agent', *map(str, arguments)]))
+        try:
+            result = subprocess.run(cmd, input=data, stdout=subprocess.PIPE if stream is None else stream,
+                                    stderr=subprocess.PIPE, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ConnectionUnavailable('等待超算连接恢复，将继续同一任务。') from exc
+        if result.returncode == 255:
+            raise ConnectionUnavailable('等待重新登录超算，将继续同一任务。')
+        if result.returncode:
+            lines = result.stderr.decode(errors='replace').strip().splitlines()
+            raise ValueError('超算操作失败。' + (lines[-1][:350] if lines else '请查看独立任务目录的日志。'))
+        return result.stdout
+
+    def submit(self):
+        worker = Path(__file__).resolve().parents[1] / 'tools' / 'slurm_peak_worker.py'
+        return self.submit_worker(worker.read_bytes())
+
+    def submit_worker(self, data):
+        p = self.plan
+        settings = p['slurm']
+        source = str(PurePosixPath(self.remote.directory) / self.remote.folder)
+        encoded = base64.b64encode(json.dumps(p, sort_keys=True).encode()).decode()
+        args = [source, settings['project'], settings['directory'], p['run_id'], encoded,
+                settings['partition'], settings['cpus'], settings['memory'], settings['time']]
+        answer = self.ssh(SUBMIT, args, data=data).decode().strip()
+        if answer == 'RECOVERING':
+            raise ConnectionUnavailable('正在核对原提交的 Slurm 作业编号。')
+        if not re.fullmatch(r'[1-9]\d*', answer):
+            raise ValueError('Slurm 返回了无效的作业编号')
+        return answer
+
+    def in_job(self, command, job_id, *args, **kwargs):
+        if not re.fullmatch(r'[1-9]\d*', job_id):
+            raise ValueError('Slurm 作业编号无效')
+        enter = ('set -eu; dir=$1; if [[ "$dir" != /* ]]; then dir="$(realpath -e -- "$HOME")/$dir"; fi; cd -P -- "$dir"; '
+                 '[[ "$PWD" == "$dir" && "$(cat job.id)" == "$2" ]]; ')
+        return self.ssh(enter + command, [self.directory, job_id, *args], **kwargs)
+
+    def status(self, job_id):
+        state = self.in_job(
+            'state=$(sacct -nX -P -j "$2" -o JobID,State | awk -F"|" -v id="$2" \'$1==id {print $2;exit}\'); '
+            'if [[ -z "$state" ]]; then state=$(squeue -h -j "$2" -o "%T" 2>/dev/null || true); fi; '
+            'if [[ "$state" == COMPLETED && ! -s receipt.json ]]; then echo MISSING_RECEIPT; '
+            'else printf "%s\\n" "$state"; fi', job_id).decode().strip().split()
+        return state[0].rstrip('+') if state else 'PENDING'
+
+    def read(self, job_id, name, limit, stream=None):
+        if name not in FILE_TYPES:
+            raise ValueError('未知的超算回传文件')
+        return self.in_job('[[ ! -L "$3" && -f "$3" && $(stat -c %s -- "$3") -le "$4" ]]; head -c "$4" -- "$3"',
+                           job_id, name, limit, stream=stream, timeout=180)
+
+    def collect(self, job_id, package):
+        root = self.root / OUTPUT
+        if root.resolve() != root:
+            raise ValueError('本地回传目录路径无效')
+        root.mkdir(parents=True, exist_ok=True)
+        destination = root / self.plan['run_id']
+        if destination.is_symlink():
+            raise ValueError('本地回传目录路径无效')
+
+        def registered():
+            if (destination / REMOTE_INDEX).is_file():
+                check_package(package, self.plan)
+                receipt_files(json.loads((destination / 'receipt.json').read_text()), self.plan, job_id)
+                return read_index(destination / REMOTE_INDEX)['after']
+            return verify_return(destination, self.plan, job_id, package)
+
+        if destination.exists():
+            return registered()
+        check_package(package, self.plan)
+        raw = self.read(job_id, 'receipt.json', 65536)
+        files = receipt_files(json.loads(raw), self.plan, job_id)
+        scope = {**self.remote.source_record(), 'directory': self.directory, 'folder': ''}
+        remote = RemoteDirectory.from_record(self.root, scope)
+        verified = remote.verify_files(files)
+        qc = self.read(job_id, 'peak_qc.tsv', TABLE_LIMIT)
+        if hashlib.sha256(qc).hexdigest() != verified['peak_qc.tsv']['sha256']:
+            raise ValueError('超算落峰统计未通过校验')
+        with tempfile.TemporaryDirectory(dir=root, prefix='.incoming-') as tmp:
+            stage = Path(tmp) / self.plan['run_id']
+            stage.mkdir()
+            (stage / 'receipt.json').write_bytes(raw)
+            table = stage / 'peak_qc.tsv'
+            table.write_bytes(qc)
+            bed = RemoteFile(remote, 'rerun.bed', verified['rerun.bed'])
+            after = verify_metrics(table, bed, self.plan, package)
+            index = {'source': scope, 'files': verified, 'after': after}
+            (stage / REMOTE_INDEX).write_text(json.dumps(index, ensure_ascii=False), encoding='utf-8')
+            try:
+                stage.rename(destination)
+            except OSError:
+                if not destination.is_dir() or destination.is_symlink():
+                    raise
+                return registered()
+            return after
+
+
+def receipt_files(receipt, plan, job_id):
+    expected = {key: plan[key] for key in ('run_id', 'source_digest', 'package_id', 'target', 'control',
+                                          'reference', 'qvalue', 'versions', 'before')}
+    if (any(receipt.get(k) != v for k, v in expected.items()) or receipt.get('job_id') != job_id
+            or receipt.get('exit_code') != 0):
+        raise ValueError('回传作业、输入、版本或参数与确认记录不一致')
+    files = receipt.get('files', {})
+    if (set(files) != FILE_TYPES.keys() - {'receipt.json'}
+            or any(type(row.get('bytes')) is not int or not 0 <= row['bytes'] <= DISPLAY_LIMIT
+                   or not re.fullmatch(r'[0-9a-f]{64}', row.get('sha256', '')) for row in files.values())):
+        raise ValueError('回传文件清单无效')
+    return files
+
+
+def check_package(package, plan):
+    if package.id != plan['package_id'] or package.supercomputer.get('digest') != plan['source_digest']:
+        raise ValueError('回传与当前首包版本不匹配')
+
+
+def verify_return(folder, plan, job_id, package):
+    check_package(package, plan)
+    files = receipt_files(json.loads((folder / 'receipt.json').read_text()), plan, job_id)
+    for name, row in files.items():
+        path = folder / name
+        if path.resolve() != path or path.stat().st_size != row['bytes'] or sha256(path) != row['sha256']:
+            raise ValueError(f'回传文件校验失败 {name}')
+    return verify_metrics(folder / 'peak_qc.tsv', folder / 'rerun.bed', plan, package)
+
+
+def verify_metrics(table, bed, plan, package):
+    sizes = chrom_sizes(package.asset(plan['target'], 'reference.chrom.sizes')[0])
+    count, _, _ = peak_bed(bed, sizes)
+    with table.open(encoding='utf-8') as stream:
+        rows = list(csv.DictReader(stream, delimiter='\t'))
+    if len(rows) != 2 or {row['sample_id'] for row in rows} != {plan['target'], plan['control']}:
+        raise ValueError('回传统计缺少匹配的两个样本')
+    after = {'qvalue': plan['qvalue'], 'peak_count': count}
+    for row in rows:
+        role = 'target' if row['sample_id'] == plan['target'] else 'igg'
+        total, hits = int(row['effective_fragments']), int(row['fragments_in_peaks'])
+        if (row['peak_set'] != 'rerun' or count != int(row['peak_count']) or not 0 <= hits <= total
+                or total != plan['before'][role]['fragments'] or total <= 0
+                or not math.isclose(hits / total, float(row['frip']), rel_tol=0, abs_tol=1e-9)):
+            raise ValueError('回传峰数、有效片段或落峰比例与原始数据不一致')
+        after[role] = {'fragments': total, 'frip': hits / total}
+    return after
+
+
+def result_file(root, run, name):
+    remote = run['remote_rerun']
+    folder = root / OUTPUT / run['id']
+    path = folder / name
+    if path.resolve() != path:
+        raise ValueError('超算回传文件路径无效')
+    if path.is_file():
+        return path
+    if not (folder / REMOTE_INDEX).is_file():
+        raise ValueError('超算回传文件不可用')
+    index = read_index(folder / REMOTE_INDEX)
+    plan = remote['plan']
+    source = index['source']
+    expected = f"{plan['slurm']['directory']}/{run['id']}"
+    if (source['directory'] != expected or source.get('folder') or index['after'] != remote['after']
+            or source['ssh_identity'] != remote.get('ssh_identity', 'legacy') or name not in index['files']):
+        raise ValueError('登记的超算产物与重算记录不一致')
+    return RemoteFile(RemoteDirectory.from_record(root, source), name, index['files'][name])

@@ -1,37 +1,67 @@
-# CUT&Tag Agent
+# CUT&Tag 工作台
 
-用本地网页导入 CUT&Tag 计算结果、查看质控和 IGV 轨道、下载报告，并按授权范围使用模型复核。也支持本地工具流程。
+在自己的电脑上同步超算交付，查看质控、IGV 轨道、候选峰和项目报告。模型依据结构化质控统计给出建议。人工确认后可以提交已配置的超算重跑，再查看两轮结果。
 
-- 从双端 FASTQ 或已有 BAM 开始，用 fastp、Bowtie 2、SAMtools、deepTools 和 MACS3 生成质控、CPM 轨道和候选峰。
-- 比较目标与匹配 IgG。模型可以根据结构化质控摘要建议调整 MACS3 的 q 值。人工确认后最多重跑一次，保留两轮记录。
-- 导入计算同学交回的结果包，检查输入和缺项，预览注释和差异表，下载样本或项目报告。
-- 在浏览器里查看 BigWig、BED 与重算前后的对照。科学判读需要结合实验设计和人工复核。
+## 1. 下载并启动
 
-## 本地启动
-
-需要 Git 和 Python 3.9 或更高版本。以下命令会打开可直接使用的合成演示，查看轨道和报告只需 Python。
+macOS 或 Linux 上准备 Git、Python 3.9+、OpenSSH 和浏览器。Windows 可在 WSL2 中运行。超算工作流使用 Python 标准库启动，电脑端无需安装 Docker 或生信工具。
 
 ```bash
 git clone https://github.com/yizego1-star/CUT-Tag-Agent.git
 cd CUT-Tag-Agent
-python3 -B app.py --demo
+./start.sh --demo
 ```
 
-打开[合成结果页](http://127.0.0.1:8766/#result-packages/synthetic-demo/synthetic-target)。可查看两条轨道、带和不带 IgG 的峰数与落峰比例、合成注释表以及项目报告。网页在各自电脑运行，停止时按 `Ctrl+C`。
+打开终端显示的地址，可查看合成轨道、峰比较和报告。按 `Ctrl+C` 结束演示。已有仓库时，可在仓库目录运行 `git pull --ff-only` 更新。
 
-已有仓库时在该目录运行 `git pull --ff-only`。使用自己的结果包时，放入 `data/result_packages/<批次编号>/`，打开「样本库 → 导入计算结果」。结果包格式、模型和 Docker 工具的用法见[本地使用说明](docs/local-setup.md)。
+## 2. 配置团队交付目录
 
-## 代码与验证
-
-| 路径 | 内容 |
-| --- | --- |
-| `app.py`、`cuttag_web/` | 本地 API、任务编排、质控与模型复核 |
-| `web/dist/` | 原生网页和随附的 IGV.js |
-| `tools/` | 容器配方、分析脚本和本地工具入口 |
-| `tests/` | 合成输入测试与浏览器检查 |
+在仓库根目录建好本机配置目录。
 
 ```bash
-python3 -m unittest discover -s tests -v
+mkdir -p .local
 ```
 
-仓库提供项目源码和合成演示。真实测序数据、参考文件、运行结果、授权记录和凭据保存在各自本地。随附的 IGV.js 使用 [MIT 许可证](web/dist/vendor/igv-3.8.9-LICENSE.txt)。
+将团队提供的配置保存为 `.local/supercomputer_results.json`。如果只读取已经完成的交付，可用下面的结构。把示例路径换成团队给出的**超算端共享绝对路径**。
+
+```json
+{
+  "directory": "/shared/cuttag/demo_project/results",
+  "additional_deliveries": []
+}
+```
+
+每位同学用自己的账号读取同一个 `directory`。同步会检查这个目录和它的直接子目录。已经放在其他位置的完整交付，可将每个包所在的目录填入 `additional_deliveries`。使用同一个交付包编号可以确认读取的是同一版本。[首算与重跑配置示例](examples/supercomputer_results.example.json)
+
+## 3. 用自己的 SSH 账号连接
+
+1. 在仓库目录运行 `./start.sh`。打开终端显示的地址，进入「接入设置」。默认端口是 `8766`，端口被占用时可用 `./start.sh --port 8767`。
+2. 新电脑若尚未信任超算主机，可先在终端用下面的格式连接。用团队提供的指纹核对提示，确认后按 `Ctrl+C` 回到网页。
+
+   ```bash
+   ssh -NT -p 22 your_account@hpc.example.org
+   ```
+
+   在「接入设置」的「SSH 配置」填写相同的主机、端口和自己的账号。
+
+   ```sshconfig
+   Host cuttag
+       HostName hpc.example.org
+       User your_account
+       Port 22
+   ```
+
+3. 点击「保存并连接」。按提示分别输入自己的 SSH 密码和验证码。登录后检查页面显示的账号和交付目录。
+4. 打开「导入计算结果」并点「刷新同步」。在「样本库」打开已有交付，核对目标样本、匹配 IgG 和包编号，再查看质控、峰和 IGV 轨道。
+
+## 4. 使用模型复核和计算
+
+按团队的模型授权在本机 `.env` 填地址、模型名和 API Key，并放好对应的本机摘要授权文件。通过「接入设置」的合成模型连接测试后，可在交付页发起复核。初算和重跑还需要团队提供的 Slurm 配置及获准的提交目录。确认具体模型建议后，可以提交重跑并查看前后对照。 [超算工作台部署指南](docs/超算工作台部署.md)
+
+## 开发检查
+
+```bash
+python3 -B -m unittest discover -s tests
+```
+
+仓库包含应用源码、合成示例和测试。真实数据留在超算，团队配置、`.env`、模型授权文件和运行记录留在各自获准的环境。前端随附的 IGV.js 使用 [MIT 许可证](web/dist/vendor/igv-3.8.9-LICENSE.txt)。

@@ -1,0 +1,414 @@
+"""Register verified results through an authenticated read-only SSH session."""
+
+import argparse
+import csv
+import hashlib
+import io
+import json
+import re
+import shlex
+import subprocess
+import tempfile
+from copy import copy
+from pathlib import Path, PurePosixPath
+
+from .downstream_results import DELIVERABLES
+from .delivery_reports import PACKAGE_REPORTS, SAMPLE_REPORTS
+from .package_intake import PackageIntake
+from .result_packages import IDENTIFIER, PACKAGE_HOME, TABLES, ResultPackage
+from .supercomputer_files import (
+    CONFIG, REMOTE_INDEX, RemoteDirectory, delivery_directories, read_config, relative_path, task_directory,
+)
+
+
+TABLE_LIMIT = 8 * 1024 * 1024
+DISPLAY_LIMIT = 256 * 1024 * 1024
+PEAK_KINDS = {'without_IgG': 'baseline_peaks', 'with_IgG': 'with_igg_peaks'}
+DOWNSTREAM_PATHS = {kind: f'{kind}.{"bed" if kind == "consensus_peaks" else "tsv"}' for kind in DELIVERABLES}
+MANIFEST_COLUMNS = ('control_id', 'peak_set_id', 'normalization', 'bin_bp', 'peak_mode', 'qvalue', 'tool_version')
+QC_COLUMNS = ('raw_read_pairs', 'clean_read_pairs', 'raw_q30_rate', 'clean_q30_rate',
+              'retained_fraction', 'effective_per_clean_pair')
+RETAINED_SAMPLE_FILES = (
+    ('bam', 'filtered_bam', ('alignment/{id}.bam',)),
+    ('bai', 'bam_index', ('alignment/{id}.bam.bai',)),
+    ('fragments', 'fragments', ('fragments/{id}.bed.gz',)),
+    ('fastqc_before', 'fastqc_raw_html', ('qc/raw/{id}_1_fastqc.html', 'qc/raw/{id}_2_fastqc.html')),
+    ('fastqc_after', 'fastqc_clean_html', ('qc/clean/{id}.R1.clean_fastqc.html', 'qc/clean/{id}.R2.clean_fastqc.html')),
+)
+
+
+class SupercomputerResults(RemoteDirectory):
+    def __init__(self, root, folder=''):
+        try:
+            config = read_config(root)
+        except FileNotFoundError:
+            raise ValueError('本机还未设置超算结果目录') from None
+        directories = delivery_directories(config)
+        super().__init__(root, directories[0], folder)
+        self.additional_deliveries = directories[1:]
+        self.task_directory = task_directory(config)
+
+    def completed_packages(self):
+        listing = self.read_only('find -P . -mindepth 1 -maxdepth 2 -type f -name SHA256SUMS -print',
+                                 timeout=20, error='无法读取超算结果目录')
+        for name in sorted(set(listing.decode('utf-8', errors='replace').splitlines())):
+            match = re.fullmatch(rf'\./(?:({IDENTIFIER})/)?SHA256SUMS', name)
+            if match:
+                folder = match[1] or ''
+                source = copy(self)
+                source.folder = folder
+                yield folder or 'results', source
+        for directory in self.additional_deliveries:
+            source = copy(self)
+            source.directory, source.folder = directory, ''
+            if self.task_directory:
+                generated = re.fullmatch(rf'{re.escape(self.task_directory)}/(run-[0-9a-f]{{12}})/results', directory)
+                if generated:
+                    source.first_pass_run = generated[1]
+            yield directory, source
+
+    def file_sizes(self, paths):
+        names = ' '.join(shlex.quote(relative_path(path)) for path in paths)
+        script = (f'for name in {names}; do file=$(realpath -e -- "$name") || continue; '
+                  'if test "$file" = "$PWD/$name" && test -f "$file"; then '
+                  'size=$(stat -c %s -- "$file") || continue; printf "%s\\t%s\\n" "$name" "$size"; fi; done')
+        output = self.read_only(script, timeout=30, error='暂时无法核对留在超算的文件')
+        return {name: int(size) for name, size in (line.split('\t') for line in output.decode().splitlines())}
+
+    def read(self, name, limit, *, prefix_only=False):
+        remote_name = shlex.quote(relative_path(name))
+        count = limit if prefix_only else limit + 1
+        script = (f'file=$(realpath -e -- {remote_name}); '
+                  f'test "$file" = "$PWD"/{remote_name} && test -f "$file"; head -c {count} -- "$file"')
+        data = self.read_only(script, timeout=30, error=f'无法只读获取 {PurePosixPath(name).name}，请检查交付目录')
+        if len(data) > limit:
+            raise ValueError(f'{PurePosixPath(name).name} 超出接收大小限制')
+        return data
+
+
+def read_rows(data, fields, name):
+    reader = csv.DictReader(io.StringIO(data.decode('utf-8-sig')), delimiter='\t', strict=True)
+    if not reader.fieldnames or not set(fields) <= set(reader.fieldnames) or len(set(reader.fieldnames)) != len(reader.fieldnames):
+        raise ValueError(f'超算 {name} 的字段与交付格式不一致')
+    rows = list(reader)
+    if any(None in row or None in row.values() for row in rows):
+        raise ValueError(f'超算 {name} 的行列数不一致')
+    return rows
+
+
+def write_table(folder, name, rows, *extra):
+    with (folder / name).open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.DictWriter(stream, TABLES[name] + extra, delimiter='\t', lineterminator='\n', extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def display_rows(samples, manifest, *, limit=DISPLAY_LIMIT):
+    roles = {row['role']: row for row in samples}
+    if len(samples) != 2 or set(roles) != {'target', 'igg'}:
+        raise ValueError('当前只读接收只支持一份目标样本和它的匹配 IgG')
+    target, control = roles['target'], roles['igg']
+    if (target['control_id'] != control['sample_id'] or target['reference'] != control['reference']
+            or target['sample_id'] == control['sample_id']
+            or any(not re.fullmatch(IDENTIFIER, row['sample_id']) for row in samples)):
+        raise ValueError('超算样本表的目标、对照或参考不一致')
+    ref, target_id = target['reference'], target['sample_id']
+    track_ids = {row['sample_id'] for row in samples}
+    required = {('', 'chrom_sizes'): 'reference/chrom.sizes', (target_id, 'tss_heatmap'): 'signal/TSS.heatmap.png'}
+    required.update({(sid, 'coverage'): f'samples/{sid}/signal/{sid}.bw' for sid in track_ids})
+    required.update({(target_id, kind): f'peaks/{peak_set}.bed' for peak_set, kind in PEAK_KINDS.items()})
+    expected = {**required, **{(target_id, kind): name for kind, name in DOWNSTREAM_PATHS.items()}}
+    report_paths = {(sid, artifact, f'samples/{sid}/{name.format(id=sid)}'): kind
+                    for sid in track_ids for kind, (artifact, name, _) in SAMPLE_REPORTS.items()}
+    shared_reports = {(artifact, name): kind for kind, (artifact, name, _) in PACKAGE_REPORTS.items() if artifact}
+    selected = {}
+    for row in manifest:
+        artifact, sid = row['artifact_type'], row['sample_id']
+        if artifact == 'chrom_sizes':
+            kind, sid = 'chrom_sizes', ''
+        elif artifact == 'heatmap_png':
+            kind, sid = 'tss_heatmap', target_id
+        elif artifact == 'bigwig' and sid in track_ids:
+            kind = 'coverage'
+        elif artifact == 'peaks' and sid == target_id and row['peak_set'] in PEAK_KINDS:
+            kind = PEAK_KINDS[row['peak_set']]
+        elif artifact in DOWNSTREAM_PATHS and sid in ('', target_id):
+            kind, sid = artifact, target_id
+        elif (sid, artifact, row['path']) in report_paths:
+            kind = report_paths[(sid, artifact, row['path'])]
+        elif sid in ('', target_id) and (artifact, row['path']) in shared_reports:
+            kind, sid = shared_reports[(artifact, row['path'])], ''
+        else:
+            continue
+        key = (sid, kind)
+        if key in selected or row['reference_id'] != ref:
+            raise ValueError('超算展示文件重复登记或参考不一致')
+        if key in expected and row['path'] != expected[key]:
+            raise ValueError('超算展示文件路径与交付清单约定不一致')
+        selected[key] = {
+            'sample_id': sid, 'kind': kind, 'reference': ref, 'path': relative_path(row['path']),
+            'scope': 'whole_genome', 'size': int(row['size_bytes']), 'peak_set_id': row['peak_set'],
+            'control_id': control['sample_id'] if kind == 'with_igg_peaks' else '',
+        }
+    if not required.keys() <= selected.keys():
+        raise ValueError('超算交付清单缺少展示所需的峰、轨道、参考或热图')
+    if any(row['size'] <= 0 for row in selected.values()) or sum(row['size'] for row in selected.values()) > limit:
+        raise ValueError('超算展示文件超出当前结果包口径支持的大小')
+    return target_id, list(selected.values())
+
+
+def retained_on_supercomputer(samples, manifest, checksums, remote):
+    expected = [('', samples[0]['reference'], 'multiqc', 'multiqc_report', ['multiqc/multiqc_report.html'])]
+    for row in samples:
+        sid = row['sample_id']
+        expected.extend((sid, row['reference'], kind, artifact,
+                         [f'samples/{sid}/{name.format(id=sid)}' for name in names])
+                        for kind, artifact, names in RETAINED_SAMPLE_FILES)
+    declared = {(row['sample_id'], row['reference_id'], row['artifact_type'], row['path']): row['size_bytes']
+                for row in manifest}
+    groups = []
+    for sid, ref, kind, artifact, names in expected:
+        sizes = {name: int(declared.get((sid, ref, artifact, name), 0)) for name in names}
+        if all(size > 0 and name in checksums for name, size in sizes.items()):
+            groups.append((sid, kind, sizes))
+    if not groups:
+        return {}
+    actual = remote.file_sizes(sorted({name for _, _, sizes in groups for name in sizes}))
+    retained = {}
+    for sid, kind, sizes in groups:
+        if all(actual.get(name) == size for name, size in sizes.items()):
+            retained.setdefault(sid, []).append(kind)
+    return retained
+
+
+def check_complete_delivery(samples, manifest, checksums, remote):
+    required = dict.fromkeys(('samples.tsv', 'qc.tsv', 'peak_qc.tsv'), '汇总表')
+    for kind in ('multiqc', 'tss_matrix', 'average_signal'):
+        _, path, label = PACKAGE_REPORTS[kind]
+        required[path] = label
+    for kind in ('peak_annotation', 'motif_enrichment'):
+        required[DOWNSTREAM_PATHS[kind]] = DELIVERABLES[kind]
+    for sample in samples:
+        sid = sample['sample_id']
+        for _, _, paths in RETAINED_SAMPLE_FILES:
+            for path in paths:
+                required[f'samples/{sid}/{path.format(id=sid)}'] = f'{sid} {Path(path).name}'
+        for kind, (_, path, label) in SAMPLE_REPORTS.items():
+            if kind in ('fastp', 'alignment_qc') or kind.startswith(('fastqc_before_r', 'fastqc_after_r')):
+                required[f'samples/{sid}/{path.format(id=sid)}'] = f'{sid} {label}'
+    declared = {}
+    for row in manifest:
+        name = relative_path(row['path'])
+        size = int(row['size_bytes'])
+        if (name in declared or size < 0 or name not in checksums):
+            raise ValueError(f'交付清单的路径、大小或校验值有误（{Path(name).name}）')
+        declared[name] = size
+    missing = [label for name, label in required.items() if not declared.get(name)]
+    if missing:
+        raise ValueError('交付包待补齐 ' + '、'.join(missing[:8]))
+    names = list(declared)
+    for start in range(0, len(names), 128):
+        group = names[start:start + 128]
+        actual = remote.file_sizes(group)
+        for name in group:
+            if actual.get(name) != declared[name]:
+                raise ValueError(f'交付文件缺失或大小不符（{Path(name).name}）')
+    return len(declared)
+
+
+def receive_results(root, remote, *, complete=False, expected=None):
+    metadata = {name: remote.read(name, TABLE_LIMIT) for name in (*TABLES, 'SHA256SUMS')}
+    checksums = {}
+    for line in metadata['SHA256SUMS'].decode('utf-8').splitlines():
+        match = re.fullmatch(r'([0-9a-f]{64}) [ *](?:\./)?(.+)', line)
+        if match:
+            checksums[match[2]] = match[1]
+    for name in TABLES:
+        if complete and name not in checksums:
+            raise ValueError(f'交付清单缺少 {name} 的校验值')
+        if name in checksums and hashlib.sha256(metadata[name]).hexdigest() != checksums[name]:
+            raise ValueError(f'超算 {name} 的校验值不一致，请等交付完成后再接收')
+
+    source_samples = read_rows(metadata['samples.tsv'], ('sample_id', 'role', 'igg_sample_id', 'reference_id'), 'samples.tsv')
+    samples = [{**row, 'role': row['role'].lower(), 'control_id': row['igg_sample_id'], 'reference': row['reference_id']}
+               for row in source_samples]
+    manifest = read_rows(metadata['run_manifest.tsv'],
+                         ('artifact_type', 'sample_id', 'path', 'reference_id', 'peak_set', 'size_bytes'), 'run_manifest.tsv')
+    first_pass_run = getattr(remote, 'first_pass_run', '')
+    target, files = display_rows(samples, manifest, limit=2 * DISPLAY_LIMIT if first_pass_run else DISPLAY_LIMIT)
+    if expected is not None:
+        target_row = next(row for row in samples if row['role'] == 'target')
+        if (target, target_row['control_id'], target_row['reference']) != expected:
+            raise ValueError('交付包的目标、匹配 IgG 或参考与计划不一致')
+    checked_files = check_complete_delivery(samples, manifest, checksums, remote) if complete else None
+    if len(target) > 107:
+        raise ValueError('超算目标样本标识无效')
+    digest = hashlib.sha256(b'\0'.join(metadata.values())).hexdigest()
+    package_id = f'{target}-{digest[:12]}'
+    report_paths = [row['path'] for row in files if row['kind'] in SAMPLE_REPORTS or row['kind'] in PACKAGE_REPORTS]
+    available = remote.file_sizes(report_paths) if report_paths else {}
+    for row in files:
+        if row['path'] in available and available[row['path']] != row['size']:
+            raise ValueError(f"超算报告大小与交付清单不一致（{PurePosixPath(row['path']).name}）")
+    missing_reports = sorted(set(report_paths) - available.keys())
+    if missing_reports:
+        missing = set(missing_reports)
+        files = [row for row in files if row['path'] not in missing]
+    files.append({'sample_id': '', 'kind': 'source_manifest', 'path': PACKAGE_REPORTS['source_manifest'][1],
+                  'reference': samples[0]['reference'], 'scope': 'delivery', 'size': len(metadata['run_manifest.tsv'])})
+    result = {'package_id': package_id, 'sample_id': target}
+    if checked_files is not None:
+        result['checked_files'] = checked_files
+    source = {'source': 'supercomputer', 'digest': digest,
+              'storage': 'remote', **remote.source_record(),
+              'retained': retained_on_supercomputer(samples, manifest, checksums, remote)}
+    if first_pass_run:
+        source['first_pass_run'] = first_pass_run
+    if missing_reports:
+        source['missing_reports'] = missing_reports
+
+    home = root / PACKAGE_HOME
+    if home.resolve() != home:
+        raise ValueError('本机收包目录路径越界')
+    home.mkdir(parents=True, exist_ok=True)
+    final = home / package_id
+    previous = ResultPackage(root, package_id) if final.exists() else None
+    if previous and previous.supercomputer.get('digest') != digest:
+        raise ValueError('同名的本地结果包与当前超算版本不一致')
+
+    def registered(reused):
+        storage = 'remote' if not previous or previous.remote_index else 'local'
+        local_bytes = sum(path.stat().st_size for path in final.rglob('*') if path.is_file() and not path.is_symlink())
+        return {**result, 'bytes': local_bytes, 'storage': storage,
+                'reused': reused, 'updated': not reused and previous is not None}
+
+    if previous and not previous.remote_index:
+        return registered(True)
+
+    inventory = {}
+    for row in files:
+        name = row['path']
+        if row['kind'] == 'source_manifest':
+            continue
+        if name not in checksums:
+            raise ValueError(f'超算展示文件缺少校验值（{PurePosixPath(name).name}）')
+        inventory[name] = {'bytes': row['size'], 'sha256': checksums[name]}
+    versions = remote.verify_files(inventory)
+    reference = next(row['path'] for row in files if row['kind'] == 'chrom_sizes')
+    reference_info = versions.pop(reference)
+    index = {'source': source, 'files': versions}
+    if (previous and previous.remote_index.get('source') == source and previous.remote_index.get('files') == versions
+            and (final / reference).is_file() and (final / reference).resolve() == final / reference
+            and hashlib.sha256((final / reference).read_bytes()).hexdigest() == reference_info['sha256']):
+        return registered(True)
+
+    peak_rows = read_rows(metadata['peak_qc.tsv'],
+                          ('peak_set', 'sample_id', 'peak_count', 'fragments_in_peaks', 'effective_fragments', 'frip'), 'peak_qc.tsv')
+    peak_qc = [{**row, 'peak_set_id': row['peak_set'], 'overlapping_fragments': row['fragments_in_peaks'],
+                'total_fragments': row['effective_fragments']} for row in peak_rows]
+    track_script = remote.read('provenance/scripts/sample.sh', TABLE_LIMIT).decode('utf-8')
+    track_line = next((line for line in track_script.splitlines() if line.strip().startswith('bamCoverage ')), '')
+    track_bins = re.search(r'--binSize\s+(\d+)\b', track_line)
+    if not track_bins or not re.search(r'--normalizeUsing\s+CPM\b', track_line):
+        raise ValueError('超算 BigWig 缺少可核对的分箱及 CPM 参数')
+    for row in files:
+        if row['kind'] == 'coverage':
+            row.update(normalization='CPM', bin_bp=track_bins[1])
+        elif row['kind'] in PEAK_KINDS.values():
+            report = f"peaks/{row['peak_set_id']}_peaks.xls"
+            header = remote.read(report, 4096, prefix_only=True).decode('utf-8', errors='replace')
+            qvalue = re.search(r'^# qvalue cutoff = ([\deE.+-]+)$', header, re.MULTILINE)
+            version = re.search(r'^# This file is generated by MACS version ([\d.]+)$', header, re.MULTILINE)
+            if (not qvalue or not 0 < float(qvalue[1]) <= 1 or not version or not version[1].startswith('3.')
+                    or not re.search(r'^# format = BAMPE$', header, re.MULTILINE)):
+                raise ValueError('超算找峰输出缺少可核对的 MACS3 参数')
+            row.update(peak_mode='narrow', qvalue=float(qvalue[1]), tool_version=version[1])
+
+    with tempfile.TemporaryDirectory(prefix='.supercomputer-', dir=home) as temporary:
+        staging_root = Path(temporary)
+        folder = staging_root / PACKAGE_HOME / package_id
+        folder.mkdir(parents=True)
+        reference_bytes = remote.read(reference, 2 * 1024 * 1024)
+        if hashlib.sha256(reference_bytes).hexdigest() != reference_info['sha256']:
+            raise ValueError('超算参考长度表未通过校验')
+        (folder / reference).parent.mkdir()
+        (folder / reference).write_bytes(reference_bytes)
+        source_manifest = PACKAGE_REPORTS['source_manifest'][1]
+        (folder / source_manifest).write_bytes(metadata['run_manifest.tsv'])
+        qc = read_rows(metadata['qc.tsv'], TABLES['qc.tsv'], 'qc.tsv')
+        write_table(folder, 'samples.tsv', samples, 'batch', 'layout')
+        write_table(folder, 'run_manifest.tsv', files, *MANIFEST_COLUMNS)
+        write_table(folder, 'qc.tsv', qc, *QC_COLUMNS)
+        write_table(folder, 'peak_qc.tsv', peak_qc)
+        (folder / 'source.json').write_text(json.dumps(source) + '\n', encoding='utf-8')
+        index_path = folder / REMOTE_INDEX
+        index_path.write_text(json.dumps(index), encoding='utf-8')
+        package = ResultPackage(staging_root, package_id, remote=remote)
+        case = package.inspect(target)
+        if ((complete and not case['summary']) or set(case['metrics']) != {'baseline', 'comparison'}
+                or len(case['view']['tracks']) != 4 or not case['images']):
+            raise ValueError('展示文件或峰统计未通过本地工作台校验')
+        index.update(case=case, intake=PackageIntake(package).case(target))
+        index_text = json.dumps(index, ensure_ascii=False).encode('utf-8')
+        if len(index_text) > 8 * 1024 * 1024:
+            raise ValueError('本地复核索引超出大小限制')
+        index_path.write_bytes(index_text)
+        if previous:
+            destinations = {name: final / name for name in (*TABLES, source_manifest, reference, REMOTE_INDEX)}
+            if any(path.resolve() != path for path in destinations.values()):
+                raise ValueError('本机结果索引路径越界')
+            for name, destination in destinations.items():
+                (folder / name).replace(destination)
+        else:
+            try:
+                folder.rename(final)
+            except OSError:
+                winner = ResultPackage(root, package_id)
+                if winner.supercomputer.get('digest') != digest or not winner.remote_index:
+                    raise
+                return registered(True)
+    return registered(False)
+
+
+def synchronize(root, remote):
+    packages, errors = {}, []
+    for name, source in remote.completed_packages():
+        try:
+            row = receive_results(root, source, complete=True)
+            packages.setdefault(row['package_id'], row)
+        except (OSError, ValueError, KeyError, csv.Error, subprocess.SubprocessError) as exc:
+            errors.append({'folder': name, 'message': str(exc)})
+    return {'packages': list(packages.values()), 'errors': errors}
+
+
+def main():
+    parser = argparse.ArgumentParser(description='连接超算并登记工作台需要的结果摘要')
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--connect-only', action='store_true', help='仅在终端登录')
+    actions.add_argument('--disconnect', action='store_true', help='关闭本功能使用的 SSH 连接')
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    try:
+        remote = SupercomputerResults(root)
+        if args.disconnect:
+            remote.control('exit')
+            print('超算结果连接已关闭。')
+            return
+        remote.connect()
+        print('超算已连接。', flush=True)
+        if args.connect_only:
+            return
+        print('正在核对超算产物并登记摘要。', flush=True)
+        result = synchronize(root, remote)
+    except (OSError, ValueError, KeyError, csv.Error, subprocess.TimeoutExpired) as exc:
+        parser.exit(1, f'接收未完成。{exc}\n')
+    for row in result['packages']:
+        print(f"{row['sample_id']} 已可在样本库打开，本机结果记录约 {row['bytes'] / 1024:.1f} KB。")
+    for entry in result['errors']:
+        print(f"{entry['folder']} 暂未接收。{entry['message']}")
+    if not result['packages'] and not result['errors']:
+        print('目录里暂无可同步的超算交付包。')
+
+
+if __name__ == '__main__':
+    main()

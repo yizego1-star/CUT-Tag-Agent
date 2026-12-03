@@ -1,18 +1,24 @@
 """Read and check local result packages returned by the calculation team."""
 import csv
 import gzip
+import json
 import math
 import re
 import shutil
 import struct
 import tempfile
+from bisect import bisect_right
+from collections import defaultdict
+from copy import deepcopy
+from itertools import accumulate
 from pathlib import Path
 
 from . import hospital_pair_review as pair_review
+from .delivery_reports import PACKAGE_REPORTS, SAMPLE_REPORTS
+from .supercomputer_files import IDENTIFIER, REMOTE_INDEX, RemoteDirectory, RemoteFile, SSHUnavailable, read_index
 
 
 PACKAGE_HOME = Path('data/result_packages')
-IDENTIFIER = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,119}'
 TABLES = {
     'samples.tsv': ('sample_id', 'role', 'control_id', 'reference'),
     'run_manifest.tsv': ('sample_id', 'kind', 'path', 'reference', 'scope'),
@@ -37,28 +43,37 @@ def package_ids(root):
     if not home.is_dir() or home.resolve() != home:
         return []
     return sorted(path.name for path in home.iterdir()
-                  if re.fullmatch(IDENTIFIER, path.name) and path.is_dir() and not path.is_symlink())
+                  if re.fullmatch(IDENTIFIER, path.name) and path.is_dir() and not path.is_symlink()
+                  and any((path / name).is_file() for name in ('samples.tsv', 'run_manifest.tsv')))
 
 
 def install_demo_package(root):
-    """Install the bundled fixture in the local data directory on request."""
-    root = Path(root).resolve()
+    """Install the bundled fixture when starting the demo."""
     home = root / PACKAGE_HOME
-    if home.resolve() != home:
-        raise ValueError('演示结果包目录越界')
     destination = home / 'synthetic-demo'
-    if destination.exists() or destination.is_symlink():
+    if home.resolve() != home or destination.is_symlink():
+        raise ValueError('演示结果包目录越界')
+    if destination.is_dir():
         return
     home.mkdir(parents=True, exist_ok=True)
-    source_dir = root / 'examples' / destination.name
     with tempfile.TemporaryDirectory(prefix='.demo-', dir=home) as folder:
         staged = Path(folder) / destination.name
-        shutil.copytree(source_dir, staged)
-        try:
-            staged.rename(destination)
-        except OSError:
-            if not destination.is_dir() or destination.is_symlink():
-                raise
+        shutil.copytree(root / 'examples' / destination.name, staged)
+        staged.rename(destination)
+
+
+def supercomputer_source(folder):
+    path = folder / 'source.json'
+    try:
+        if path.resolve() != path or path.stat().st_size > 8192:
+            return {}
+        source = json.loads(path.read_text(encoding='utf-8'))
+        digest = source.get('digest') if isinstance(source, dict) and source.get('source') == 'supercomputer' else None
+        if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) and folder.name.endswith('-' + digest[:12]):
+            return source
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 def value(row, key):
@@ -179,9 +194,7 @@ def indexed_bam_header(bam, bai, expected):
     return header
 
 
-def peak_bed(path, expected):
-    count, total_width = 0, 0
-    locus = None
+def bed_intervals(path, expected):
     with path.open(encoding='utf-8') as stream:
         for line in stream:
             if not line.strip() or line.startswith(('#', 'browser ', 'track ')):
@@ -190,15 +203,74 @@ def peak_bed(path, expected):
             start, end = int(lo), int(hi)
             if not 0 <= start < end <= expected.get(chrom, 0):
                 raise ValueError('峰区间超出交付的参考坐标')
-            count += 1
-            total_width += end - start
-            if locus is None:
-                locus = f'{chrom}:{max(1, start - 799)}-{min(expected[chrom], end + 800)}'
+            yield chrom, start, end
+
+
+def peak_bed(path, expected):
+    count, total_width = 0, 0
+    locus = None
+    for chrom, start, end in bed_intervals(path, expected):
+        count += 1
+        total_width += end - start
+        if locus is None:
+            locus = f'{chrom}:{max(1, start - 799)}-{min(expected[chrom], end + 800)}'
     return count, locus, total_width / count if count else None
 
 
+def peak_examples(before_path, after_path, sizes):
+    """Pick real examples from two BEDs. Touching half-open intervals do not overlap."""
+    def by_chromosome(path):
+        peaks = defaultdict(list)
+        for chrom, start, end in bed_intervals(path, sizes):
+            peaks[chrom].append((start, end))
+        return peaks
+
+    def matches(peaks, other):
+        # Prefix maxima also handle nested intervals in an unsorted source BED.
+        ends = list(accumulate((end for _, end in other), max))
+        for start, end in peaks:
+            index = bisect_right(ends, start)
+            overlap = other[index] if index < len(other) and other[index][0] < end else None
+            yield (start, end), overlap
+
+    before, after = by_chromosome(before_path), by_chromosome(after_path)
+    examples = {}
+    for chrom in sizes:
+        old, new = sorted(before.get(chrom, ())), sorted(after.get(chrom, ()))
+        if 'lost' not in examples:
+            for peak, overlap in matches(old, new):
+                if overlap is None:
+                    examples['lost'] = (chrom, *peak)
+                    break
+        exact = set(old)
+        for peak, overlap in matches(new, old):
+            if overlap is None:
+                kind = 'added'
+            elif peak in exact:
+                kind = 'same'
+            else:
+                kind = 'changed'
+                # Prefer a boundary change that can be seen at this zoom.
+                start, end = peak
+                shift = max(abs(start - overlap[0]), abs(end - overlap[1]))
+                if shift >= (max(end, overlap[1]) - min(start, overlap[0])) / 5:
+                    examples.setdefault('visible_change', (chrom, *peak))
+            examples.setdefault(kind, (chrom, *peak))
+
+    if 'visible_change' in examples:
+        examples['changed'] = examples['visible_change']
+    windows = []
+    for kind in ('added', 'lost', 'same', 'changed'):
+        if kind in examples:
+            chrom, start, end = examples[kind]
+            flank = max(200, min(800, end - start))
+            locus = f'{chrom}:{max(1, start + 1 - flank)}-{min(sizes[chrom], end + flank)}'
+            windows.append({'kind': kind, 'locus': locus})
+    return windows
+
+
 class ResultPackage:
-    def __init__(self, root, package_id):
+    def __init__(self, root, package_id, *, remote=None):
         self.root = Path(root).resolve()
         if not isinstance(package_id, str) or not re.fullmatch(IDENTIFIER, package_id):
             raise ValueError('结果包编号无效')
@@ -206,6 +278,15 @@ class ResultPackage:
         self.folder = self.root / PACKAGE_HOME / package_id
         if self.folder.resolve() != self.folder or not self.folder.is_dir():
             raise ValueError('找不到本地结果包')
+        self.supercomputer = supercomputer_source(self.folder)
+        self.from_supercomputer = bool(self.supercomputer)
+        self.remote_index = (read_index(self.folder / REMOTE_INDEX)
+                             if self.supercomputer.get('storage') == 'remote' else {})
+        if recorded := self.remote_index.get('source'):
+            if recorded.get('digest') != self.supercomputer.get('digest'):
+                raise ValueError('超算结果索引与交付版本不一致')
+            self.supercomputer = recorded
+        self.remote = remote
         self.samples = indexed(self.table('samples.tsv'), 'sample_id')
         for (sample_id,), row in self.samples.items():
             if (not re.fullmatch(IDENTIFIER, sample_id) or not re.fullmatch(IDENTIFIER, row['reference'])
@@ -300,9 +381,11 @@ class ResultPackage:
             path, mime = self.finished_file(row), DISPLAY_FILES[name][2]
         else:
             raise ValueError('该文件未在当前结果包登记')
-        if path.resolve() != path or not path.is_file():
+        if not isinstance(path, RemoteFile) and (path.resolve() != path or not path.is_file()):
             raise ValueError('结果包文件缺失')
         suffix = path.suffix.lower()
+        if isinstance(path, RemoteFile) and 'case' in self.remote_index:
+            return path, mime
         if name.endswith('.bw'):
             with path.open('rb') as stream:
                 magic = stream.read(4)
@@ -322,20 +405,72 @@ class ResultPackage:
         if value(row, 'exit_code') not in ('', '0'):
             raise ValueError('文件对应的计算步骤未成功')
         path = self.file_path(row)
+        entry = self.remote_index.get('files', {}).get(row['path'])
+        if entry is not None and value(row, 'path_base') in ('', 'package'):
+            if self.remote is None:
+                self.remote = RemoteDirectory.from_record(self.root, self.supercomputer)
+            return RemoteFile(self.remote, row['path'], entry)
         if not path.is_file():
             raise ValueError('结果包文件缺失')
         return path
 
+    def delivery_asset(self, sample_id, role, kind):
+        pair = self.pair(sample_id)
+        reference = pair['target']['reference']
+        if role == 'package' and kind in PACKAGE_REPORTS:
+            artifact = self.manifest.get(('', kind, reference))
+        elif role in pair and kind in SAMPLE_REPORTS:
+            artifact = self.manifest.get((pair[role]['sample_id'], kind, reference))
+        else:
+            artifact = None
+        if not artifact:
+            raise ValueError('该交付文件未登记')
+        return self.finished_file(artifact)
+
+    def delivery_reports(self, sample_id):
+        pair = self.pair(sample_id)
+        prefix = f'/api/result-packages/{self.id}/{sample_id}/delivered'
+        tables = {'package': PACKAGE_REPORTS, **dict.fromkeys(pair, SAMPLE_REPORTS)}
+        reports = []
+        for role, entries in tables.items():
+            for kind, (_, _, label) in entries.items():
+                try:
+                    path = self.delivery_asset(sample_id, role, kind)
+                except ValueError:
+                    continue
+                reports.append({'role': role, 'kind': kind, 'label': label, 'url': f'{prefix}/{role}/{kind}',
+                                'bytes': path.stat().st_size})
+        return reports
+
+    def retained_kinds(self, sample_id):
+        retained = self.supercomputer.get('retained', {})
+        kinds = retained.get(sample_id) if isinstance(retained, dict) else None
+        return kinds if isinstance(kinds, list) else []
+
+    def peak_comparison_view(self, sample_id, view, before, after, comparison):
+        sizes = chrom_sizes(self.asset(sample_id, 'reference.chrom.sizes')[0])
+        examples = peak_examples(before, after, sizes)
+        return {**view, 'comparison': comparison, 'peak_examples': examples,
+                'loci': [example['locus'] for example in examples] or view['loci']}
+
     def inspect(self, sample_id):
         pair = self.pair(sample_id)
+        cached = self.remote_index.get('case', {})
+        if cached.get('sample_id') == sample_id:
+            return deepcopy(cached)
         ref = pair['target']['reference']
         control_id = value(pair['target'], 'control_id')
         prefix = f'/api/result-packages/{self.id}/{sample_id}'
         files = self.files(sample_id)
         available, issues, tracks, counts, widths, loci = {}, [], [], {}, {}, []
+        missing = self.supercomputer.get('missing_reports')
+        if isinstance(missing, list):
+            issues.extend(f'交付清单已登记，超算暂未找到 {Path(name).name}' for name in missing if isinstance(name, str))
         for name in files:
             try:
                 available[name] = self.asset(sample_id, name)[0]
+            except SSHUnavailable:
+                raise
             except ValueError as exc:
                 issues.append(f'{name}：{exc}')
         sizes = chrom_sizes(available['reference.chrom.sizes']) if 'reference.chrom.sizes' in available else {}
@@ -373,13 +508,27 @@ class ResultPackage:
                         loci.append(locus)
                     track = {'name': label, 'format': 'bed', 'color': color, 'url': f'{prefix}/files/{alias}'}
                 tracks.append(track)
+            except SSHUnavailable:
+                raise
             except (OSError, ValueError, struct.error) as exc:
                 issues.append(f'{label}：{exc}')
-        alignment_errors = []
+        alignment_errors, retained_files = [], []
         for sample in pair.values():
             sid = sample['sample_id']
+            retained = self.retained_kinds(sid)
             for kind, label in (('fragments', '片段 BED'), ('fastqc_before', '清理前 FastQC'), ('fastqc_after', '清理后 FastQC')):
                 row = self.manifest.get((sid, kind, ref))
+                mates = tuple(self.manifest.get((sid, f'{kind}_r{mate}_html', ref)) for mate in (1, 2)) if kind.startswith('fastqc_') else ()
+                if not row and mates and all(mates):
+                    try:
+                        for item in mates:
+                            self.finished_file(item)
+                    except ValueError as exc:
+                        issues.append(f'{sid} {label}：{exc}')
+                    continue
+                if not row and kind in retained:
+                    retained_files.append(f'{sid} {label}')
+                    continue
                 try:
                     if not row:
                         raise ValueError('未登记')
@@ -388,7 +537,10 @@ class ResultPackage:
                     issues.append(f'{sid} 缺少{label}' if not row else f'{sid} {label}：{exc}')
             bam, bai = (self.manifest.get((sid, kind, ref)) for kind in ('bam', 'bai'))
             if not bam or not bai:
-                issues.append(f'{sid} 缺少 BAM 或 BAI')
+                if not (bam or bai) and 'bam' in retained and 'bai' in retained:
+                    retained_files.append(f'{sid} BAM/BAI')
+                else:
+                    issues.append(f'{sid} 缺少 BAM 或 BAI')
             elif sizes:
                 try:
                     indexed_bam_header(self.finished_file(bam), self.finished_file(bai), sizes)
@@ -396,12 +548,15 @@ class ResultPackage:
                     alignment_errors.append(f'{sid} BAM/BAI：{exc}')
         issues.extend(alignment_errors)
         multiqc = self.manifest.get(('', 'multiqc', ref))
-        try:
-            if not multiqc:
-                raise ValueError('未登记')
-            self.finished_file(multiqc)
-        except ValueError as exc:
-            issues.append('缺少 MultiQC 汇总' if not multiqc else f'MultiQC 汇总：{exc}')
+        if not multiqc and 'multiqc' in self.retained_kinds(''):
+            retained_files.append('MultiQC 汇总')
+        else:
+            try:
+                if not multiqc:
+                    raise ValueError('未登记')
+                self.finished_file(multiqc)
+            except ValueError as exc:
+                issues.append('缺少 MultiQC 汇总' if not multiqc else f'MultiQC 汇总：{exc}')
         for name in ('qc.tsv', 'peak_qc.tsv'):
             if not (self.folder / name).is_file():
                 issues.append(f'缺少 {name}')
@@ -430,6 +585,17 @@ class ResultPackage:
         view = {'loci': list(dict.fromkeys(loci[1:] + loci[:1])), 'tracks': tracks,
                 'reference': {'id': ref, 'name': ref, 'format': 'chromsizes', 'url': f'{prefix}/files/reference.chrom.sizes'}} if tracks else None
         return {'sample_id': sample_id, 'control_id': control_id, 'reference': ref, 'issues': issues,
+                'retained_files': retained_files,
+                'reports': self.delivery_reports(sample_id),
+                'run_parameters': {alias: {key: value(row, key) for key in (
+                    'bin_bp', 'normalization', 'qvalue', 'peak_mode', 'tool_version', 'scope',
+                ) if value(row, key)} for alias, row in files.items() if alias in available and alias.endswith(('.bw', '.bed'))},
+                'source': 'supercomputer' if self.from_supercomputer else 'local',
+                'storage': self.supercomputer.get('storage', 'local'),
+                'sample_metadata': {key: value(pair['target'], key) for key in (
+                    'organism', 'cell_type', 'cell_or_organoid_background', 'biological_target',
+                    'target', 'antibody', 'batch', 'condition', 'biological_replicate',
+                ) if value(pair['target'], key)},
                 'metrics': metrics, 'peak_widths': {label: widths[alias] for label, alias in BASE_PEAK_SETS if alias in widths},
                 'summary': summary, 'comparison': comparison, 'rerun': rerun,
                 'evidence_sources': evidence, 'review_issue': reason,
@@ -483,35 +649,41 @@ class ResultPackage:
             raise ValueError('复核需要两条通过检查的 BigWig 和两套候选峰')
         names = ('target.bw', 'igg.bw', 'baseline.bed', 'with-igg.bed')
         track, other_track, baseline, compared = (files[name] for name in names)
+        blacklist = value(baseline, 'blacklist_applied')
         if (any(files[name]['scope'] != 'whole_genome' for name in names)
                 or any(value(track, key) != value(other_track, key) for key in ('bin_bp', 'normalization'))
                 or any(value(baseline, key) != value(compared, key) for key in ('peak_mode', 'qvalue', 'blacklist_applied'))
-                or value(baseline, 'blacklist_applied') not in ('true', 'false')):
+                or (blacklist not in ('true', 'false') and (blacklist or not self.from_supercomputer))):
             raise ValueError('配对轨道或两套峰的范围和计算口径不一致')
         if not value(baseline, 'peak_set_id') or not value(compared, 'peak_set_id') or baseline['peak_set_id'] == compared['peak_set_id']:
             raise ValueError('两套峰需要分别登记峰集编号')
 
         evidence.update(settings=[source(track), source(other_track), source(baseline), source(compared)],
                         experiment_context=[source(sample) for sample in pair.values()])
+        comparison = {'action': 'compare_igg', **metrics['comparison']}
+        payload = {
+            'data_source': pair_review.DELIVERY_SCHEMA if self.from_supercomputer else pair_review.SCHEMA,
+            'settings': {'bin_bp': int(track['bin_bp']), 'normalization': track['normalization'],
+                         'peak_mode': baseline['peak_mode'], 'qvalue': float(baseline['qvalue']),
+                         'blacklist_applied': {'true': True, 'false': False}.get(blacklist)},
+            'baseline': metrics['baseline'],
+            'experiment_context': {'matched_igg': 'confirmed', **dict.fromkeys(sorted(pair_review.PENDING), 'unconfirmed')},
+        }
+        if self.from_supercomputer:
+            payload['comparison'] = comparison
+            pair_review.validate_payload(payload)
+            return payload, comparison
+
         qc_rows = {role: qc[(sample['sample_id'],)] for role, sample in pair.items()}
 
         target, igg = pair['target'], pair['igg']
         spike_fields = ('spikein_addition_stage', 'spikein_dose_pg', 'spikein_cells_per_dose')
         if any(value(target, key) != value(igg, key) or not value(target, key) for key in spike_fields):
             raise ValueError('两份样本的外标信息不完整或不同，暂不生成当前配对模型摘要')
-        payload = {
-            'data_source': pair_review.SCHEMA,
-            'settings': {'bin_bp': int(track['bin_bp']), 'normalization': track['normalization'],
-                         'peak_mode': baseline['peak_mode'], 'qvalue': float(baseline['qvalue']),
-                         'blacklist_applied': baseline['blacklist_applied'] == 'true'},
-            'baseline': metrics['baseline'],
-            'spikein': {'addition_stage': target['spikein_addition_stage'], 'dose_pg': float(target['spikein_dose_pg']),
-                        'cells_per_dose': int(target['spikein_cells_per_dose']),
-                        'actual_counts_known': all(value(sample, 'input_cells').isdigit() and int(sample['input_cells']) > 0 for sample in pair.values()),
-                        **{role: int(row['spikein_fragments']) for role, row in qc_rows.items()}},
-            'experiment_context': {'matched_igg': 'confirmed', **dict.fromkeys(sorted(pair_review.PENDING), 'unconfirmed')},
-        }
+        payload['spikein'] = {'addition_stage': target['spikein_addition_stage'], 'dose_pg': float(target['spikein_dose_pg']),
+                              'cells_per_dose': int(target['spikein_cells_per_dose']),
+                              'actual_counts_known': all(value(sample, 'input_cells').isdigit() and int(sample['input_cells']) > 0 for sample in pair.values()),
+                              **{role: int(row['spikein_fragments']) for role, row in qc_rows.items()}}
         evidence['spikein'] = [source(row) for row in (*pair.values(), *qc_rows.values())]
-        comparison = {'action': 'compare_igg', **metrics['comparison']}
         pair_review.validate_payload({**payload, 'comparison': comparison})
         return payload, comparison

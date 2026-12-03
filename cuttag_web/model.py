@@ -33,6 +33,10 @@ class ModelReplyError(ModelError):
     """A response arrived, but it could not be used to make a decision."""
 
 
+class TruncatedModelReply(ModelReplyError):
+    """The provider ended generation at its output limit."""
+
+
 def validate_summary(summary):
     allowed = {"data_source", "goal", "round_index", "reruns_left", "parameters", "execution", "bam_counts", "bw_statistics"}
     fields = {"goal": {"kind", "requested_bin_size", "note"}, "parameters": {"region", "bin_size", "normalization", "scale_factor", "sam_flag_include"},
@@ -340,15 +344,11 @@ class ModelClient:
     def pair_review_allowed(self, *, config=None):
         return self._review_allowed(PAIR_TARGET, 'paired_qc_authorization.json', pair_review.SCHEMA, pair_review.AUTH_GROUPS, config)
 
-    def result_package_review_allowed(self, package_id, sample_id, control_id, *, config=None):
-        if not control_id:
-            return False
-        return self._review_allowed(
-            sample_id, 'result_package_review_authorization.json', pair_review.SCHEMA, pair_review.AUTH_GROUPS, config,
-            bindings={'package_id': package_id, 'control_id': control_id},
-        )
+    def delivery_review_allowed(self, *, config=None):
+        return self._review_allowed(None, 'delivered_qc_authorization.json', pair_review.DELIVERY_SCHEMA,
+                                    pair_review.DELIVERY_GROUPS, config)
 
-    def _review_allowed(self, sample_id, filename, schema, groups, config, *, bindings=None):
+    def _review_allowed(self, sample_id, filename, schema, groups, config):
         if config is None:
             config = read_config(self.root)
         scope_file = self.root / '.local' / filename
@@ -360,12 +360,13 @@ class ModelClient:
             isinstance(scope, dict)
             and scope.get('schema') == schema
             and scope.get('source') == 'explicit_user_reply'
-            and isinstance(scope.get('sample_ids'), list) and sample_id in scope['sample_ids']
-            and all(scope.get(key) == value for key, value in (bindings or {}).items())
+            and (scope.get('package_source') == 'supercomputer' if sample_id is None else
+                 isinstance(scope.get('sample_ids'), list) and sample_id in scope['sample_ids'])
             and isinstance(scope.get('allowed'), list)
             and all(isinstance(group, str) for group in scope['allowed'])
             and set(scope['allowed']) == groups
             and bool(config.get('CUTTAG_LLM_BASE_URL') and config.get('CUTTAG_LLM_MODEL'))
+            and config.get('CUTTAG_ALLOW_MINIMAL_SUMMARY') == '1'
             and scope.get('base_url') == config.get('CUTTAG_LLM_BASE_URL')
             and scope.get('model') == config.get('CUTTAG_LLM_MODEL')
         )
@@ -374,10 +375,13 @@ class ModelClient:
         return self._request_qc(payload, sample_id, QC_REVIEW_SYSTEM,
                                 lambda value: validate_qc_decision(value, payload), on_request)
 
-    def review_pair(self, payload, on_request=None, *, adaptive=False, result_package=None):
+    def review_pair(self, payload, on_request=None, *, adaptive=False, trial=False):
         pair_review.validate_payload(payload, adaptive)
         config = read_config(self.root)
-        prompt = pair_review.review_prompt(payload, adaptive)
+        prompt = pair_review.review_prompt(payload, adaptive, trial=trial)
+        allowed = self.delivery_review_allowed if payload['data_source'] == pair_review.DELIVERY_SCHEMA else self.pair_review_allowed
+        reassessment = adaptive and 'rerun' in payload['comparison']
+        token_limit = 4800 if reassessment else 3600
 
         def validate(value):
             try:
@@ -385,17 +389,17 @@ class ModelClient:
             except ValueError as exc:
                 raise ModelReplyError(str(exc)) from None
 
-        def request(system):
-            allowed = (self.result_package_review_allowed(*result_package, config=config) if result_package else
-                       self.pair_review_allowed(config=config))
-            if not allowed:
-                raise ModelError('配对摘要的外部模型使用范围待确认')
-            return self._request(payload, system, validate, on_request, max_tokens=3600, config=config)
+        def request(system, max_tokens):
+            if not allowed(config=config):
+                raise ModelError('院内配对摘要的外部模型使用范围待确认')
+            return self._request(payload, system, validate, on_request, max_tokens=max_tokens, config=config)
 
         try:
-            return request(prompt)
-        except ModelReplyError:
-            return request(prompt + '\n上一次回复未通过检查。请仅回复一个完整的 JSON 对象，用双引号，数组为空时写 []，不要添加任何前后文字。')
+            return request(prompt, token_limit)
+        except ModelReplyError as exc:
+            retry_limit = 7200 if reassessment and isinstance(exc, TruncatedModelReply) else token_limit
+            return request(prompt + f'\n上一次回复未通过检查：{exc}。请按上述动作和字段直接重答，仅输出一个完整的 JSON 对象。',
+                           retry_limit)
 
     def ask_sample(self, sample_id, evidence, question, history, local_labels, other_labels, *,
                    allow_actions=True, on_request=None):
@@ -457,7 +461,7 @@ class ModelClient:
                 if paired and proposal.get("action") == "tune_igg_qvalue":
                     keys = proposal.get("evidence_used")
                     if isinstance(keys, list):
-                        proposal = {**proposal, "evidence_used": pair_review.resolve_igv_evidence(keys, evidence)}
+                        proposal = {**proposal, "evidence_used": pair_review.resolve_evidence_groups(keys, evidence)}
                     result["proposal"] = pair_review.validate_decision(proposal, plan_basis, adaptive=True)
                 elif not paired and proposal.get("action") in ("compare_peak_sets", "compare_resolution"):
                     result["proposal"] = validate_qc_decision(proposal, evidence)
@@ -530,14 +534,19 @@ class ModelClient:
                 raise ModelError("模型回复过大，未执行建议")
             envelope = json.loads(raw)
             choice = envelope["choices"][0]
+            if not isinstance(choice, dict):
+                raise ModelReplyError("模型没有返回可解析的建议")
             if choice.get("finish_reason") == "length":
-                raise ModelReplyError("模型回复被服务截断，未执行建议")
+                raise TruncatedModelReply("模型回复被服务截断，未执行建议")
             text = choice["message"]["content"]
             if not isinstance(text, str):
                 raise ModelReplyError("模型没有返回可解析的文字建议")
             decision = validate(parse_reply(text.replace(key, "[已隐藏]")))
             # Persist only the public decision and usage; never headers or raw responses.
-            return {"model": model, "decision": decision, "usage": {k: envelope.get("usage", {}).get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}}
+            usage = envelope.get("usage")
+            if not isinstance(usage, dict):
+                usage = {}
+            return {"model": model, "decision": decision, "usage": {k: usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}}
         except urllib.error.HTTPError as exc:
             raise ModelError("模型服务返回 HTTP " + str(exc.code) + "，未执行建议") from None
         except (urllib.error.URLError, TimeoutError, OSError):

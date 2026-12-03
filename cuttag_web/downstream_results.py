@@ -1,8 +1,11 @@
 """Validate and report downstream results delivered in a local result package."""
 import csv
 import math
+from collections import defaultdict, deque
+from decimal import Decimal, InvalidOperation
 
 from .result_packages import chrom_sizes, value
+from .supercomputer_files import RemoteFileUnavailable
 
 
 DELIVERABLES = {
@@ -23,6 +26,8 @@ TABLE_COLUMNS = {
 }
 COLUMN_ALIASES = {'log2FoldChange': 'log2FC', 'padj': 'fdr', 'FDR': 'fdr'}
 PREVIEW_LIMIT = 8
+MOTIF_COLUMNS = ('peak_set', 'motif', 'fdr', 'p_value', 'log_p_value', 'matched_target_windows')
+HOMER_COLUMNS = ('consensus', 'target_windows', 'target_percent', 'background_windows', 'background_percent')
 
 
 def numeric(text, low, high, *, allow_missing=False):
@@ -72,10 +77,46 @@ class DownstreamResults:
                     preview.append(fields[:4])
         return peaks, {'count': len(peaks), 'columns': ['染色体', '起点', '终点', '峰编号'], 'preview': preview}
 
+    def motif_details(self, rows, columns):
+        originals = {'with_IgG': 'homer_with_igg', 'without_IgG': 'homer_without_igg'}
+        groups = {}
+        for row in rows:
+            group = groups.setdefault(row.get('peak_set', ''), {'rows': 0, 'zero_fdr': 0, 'nonzero_fdr': 0})
+            group['rows'] += 1
+            if value(row, 'fdr'):
+                group['zero_fdr' if Decimal(row['fdr']).is_zero() else 'nonzero_fdr'] += 1
+        declared = all(self.package.manifest.get(('', kind, self.reference)) for kind in originals.values())
+        if declared:
+            expected = defaultdict(deque)
+            keys = ('motif', 'p_value', 'log_p_value', 'fdr')
+            for set_id, kind in originals.items():
+                path = self.package.delivery_asset(self.sample_id, 'package', kind)
+                with path.open(encoding='utf-8-sig', newline='') as stream:
+                    reader = csv.reader(stream, delimiter='\t', strict=True)
+                    fields = next(reader, [])
+                    if len(fields) != 9 or fields[:5] != ['Motif Name', 'Consensus', 'P-value', 'Log P-value', 'q-value (Benjamini)']:
+                        raise ValueError('HOMER 原始表的列名不符合交付格式')
+                    for row in reader:
+                        if len(row) != 9:
+                            raise ValueError('HOMER 原始表列数不一致')
+                        expected[(set_id, row[0].strip(), *(field.strip() for field in row[2:5]))].append(row)
+            for row in rows:
+                matches = expected.get((row.get('peak_set', ''), *(row.get(key, '') for key in keys)))
+                if not matches:
+                    raise ValueError('Motif 汇总表与对应峰集的 HOMER 原表不一致')
+                match = matches.popleft()
+                row.update(zip(HOMER_COLUMNS, (match[1], *match[5:9])))
+            if any(expected.values()):
+                raise ValueError('Motif 汇总表缺少 HOMER 原始条目')
+            columns = [*columns, *HOMER_COLUMNS]
+        return {'groups': groups, 'columns': columns, 'rows': [[row.get(key, '') for key in columns] for row in rows],
+                'from_homer': declared}
+
     def table(self, kind, path, peaks):
         if kind in ('counts', 'diff_peaks') and peaks is None:
             raise ValueError('请先交付可核对的统一峰集 BED')
         preview, seen, count = [], set(), 0
+        motif_rows = []
         with path.open(encoding='utf-8-sig', newline='') as stream:
             reader = csv.reader(stream, delimiter='\t', strict=True)
             fields = next(reader, [])
@@ -92,6 +133,11 @@ class DownstreamResults:
                 if not set(required) <= set(fields):
                     raise ValueError(f'需要列 {"、".join(required)}')
                 shown = [*required, *[key for key in ('contrast', 'baseMean', 'pvalue', 'peak_overlap') if key in fields]]
+                if kind == 'peak_annotation':
+                    shown = [key for key in ('peak_set', 'peak_id', 'chrom', 'start', 'end', 'region', 'nearest_gene',
+                                             'nearest_gene_id', 'distance_to_tss') if key in fields]
+                elif kind == 'motif_enrichment':
+                    shown = [key for key in MOTIF_COLUMNS if key in fields]
             for items in reader:
                 if not items:
                     continue
@@ -119,16 +165,26 @@ class DownstreamResults:
                             raise ValueError('峰编号或注释区域缺失')
                         if value(row, 'distance_to_tss'):
                             int(row['distance_to_tss'])
+                    elif kind == 'motif_enrichment':
+                        for key in ('fdr', 'p_value'):
+                            if value(row, key):
+                                number = Decimal(row[key])
+                                if not number.is_finite() or not 0 <= number <= 1:
+                                    raise ValueError(f'{key} 无效')
+                        motif_rows.append({key: row[key] for key in shown})
                     else:
                         numeric(row['fdr'], 0, 1, allow_missing=True)
-                except (ValueError, OverflowError) as exc:
+                except (ValueError, OverflowError, InvalidOperation) as exc:
                     raise ValueError(f'第 {reader.line_num} 行：{exc}') from None
                 count += 1
                 if len(preview) < PREVIEW_LIMIT:
                     preview.append([row[key] for key in shown])
         if kind == 'counts' and seen != peaks:
             raise ValueError('计数矩阵的峰编号未覆盖统一峰集')
-        return {'count': count, 'columns': shown, 'preview': preview}
+        result = {'count': count, 'columns': shown, 'preview': preview}
+        if kind == 'motif_enrichment':
+            result['motif'] = self.motif_details(motif_rows, shown)
+        return result
 
     def inspect(self):
         results, peaks = [], None
@@ -144,7 +200,9 @@ class DownstreamResults:
                 else:
                     preview = self.table(kind, path, peaks)
                 results.append({**entry, **preview, 'status': 'ready', 'url': f'{self.prefix}/downstream/{kind}', 'filename': filename})
-            except (ValueError, OSError, csv.Error) as exc:
+            except RemoteFileUnavailable as exc:
+                results.append({**entry, 'status': 'unavailable', 'message': str(exc)})
+            except (ValueError, OSError, csv.Error, InvalidOperation) as exc:
                 results.append({**entry, 'status': 'invalid', 'message': str(exc)})
         return results
 
@@ -181,7 +239,7 @@ def result_report(package_id, case, downstream):
     report.extend(['', '## 下游产物', '', '| 产物 | 状态 |', '| --- | --- |'])
     for item in downstream:
         status = (f'已读入 {item["count"]:,} 行' if item['status'] == 'ready' else
-                  '待修正' if item['status'] == 'invalid' else '待交付')
+                  {'invalid': '待修正', 'unavailable': '暂不可读'}.get(item['status'], '待交付'))
         report.append(f'| {item["label"]} | {status} |')
     if case['issues']:
         report.extend(['', '## 文件缺项与核对事项', '', *[f'- {issue}' for issue in case['issues']]])

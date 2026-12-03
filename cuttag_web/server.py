@@ -2,6 +2,7 @@ import argparse
 import copy
 import csv
 import errno
+import fcntl
 import json
 import re
 import shutil
@@ -11,8 +12,9 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from xml.etree.ElementTree import Element, SubElement, tostring
 from tools.pair_comparison_figure import FIGURE_NAME, LOCUS_NAME, OUTPUT_DIR as FIGURE_DIR, build_comparison_figure, comparison_figure_info
 from tools.prepare_hospital_pair import REFERENCE, REF_FILES, rerun_dir, rerun_peaks, stop_container
@@ -29,7 +31,16 @@ from .model import ModelClient, validate_qc_payload
 from .agent import drive_agent
 from .pipeline import PipelineRunner, MIMES as PIPELINE_ARTIFACTS, STAGES as PIPELINE_STAGES, sha256
 from .qc_evidence import SCHEMA as QC_SCHEMA
-from .result_packages import IDENTIFIER as PACKAGE_IDENTIFIER, ResultPackage, install_demo_package, package_ids
+from .result_packages import IDENTIFIER as PACKAGE_IDENTIFIER, PACKAGE_HOME, ResultPackage, install_demo_package, package_ids, supercomputer_source, value
+from .sample_context import FIELDS as SAMPLE_CONTEXT_FIELDS, IMAGE_ID, MAX_CONTEXT_REQUEST, SampleContext
+from .supercomputer_files import (
+    READ_BLOCK, RemoteFile, RemoteFileUnavailable, SSHUnavailable, delivery_directories, read_config,
+)
+from .supercomputer_login import SupercomputerLogin
+from .supercomputer_results import SupercomputerResults, synchronize
+from .supercomputer_ssh import SSH_HOST, SupercomputerSSH, config_text, legacy_ssh_settings, parse_ssh_config, read_ssh_settings
+from . import supercomputer_fastq as remote_fastq
+from . import supercomputer_rerun as cluster
 from .track_review import compare_evidence, make_qc_evidence, review_adaptive_pair, review_baseline, review_evidence
 
 CONTAINER_MODES = ("coverage", "agent", "pipeline")
@@ -45,6 +56,9 @@ PIPELINE_LOGS = ("tool.log", "bowtie2.log", "commands.json")
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SAMPLE_CONTEXT_PATH = re.compile(
+    rf'/api/sample-context/(?:({PACKAGE_IDENTIFIER})/)?({PACKAGE_IDENTIFIER})(?:/image/({IMAGE_ID}))?'
+)
 STEPS = [
     ("inputs", "检查输入", "确认本地样本和报告可读"),
     ("report", "读取历史报告", "整理已有质控指标"),
@@ -92,6 +106,9 @@ class Workbench:
         self.output_root.mkdir(parents=True, exist_ok=True)
         self.step_delay = step_delay
         self.lock = threading.RLock()
+        self.supercomputer_sync = threading.Lock()
+        self.supercomputer_login = SupercomputerLogin(self.root)
+        self.supercomputer_ssh_defaults = None
         self.runs = {}
         self.local_runs = {}
         self.cancelled = set()
@@ -122,6 +139,15 @@ class Workbench:
                     item["report_metrics"] = self.pipeline.report_metrics(self.pipeline.output_dir(item["id"]), item.get("source"))
                     self.save(item)
                 self.runs[item["id"]] = item
+        for run_id in list(self.runs):
+            item = self.runs[run_id]
+            if item.get('status') == 'remote_pending':
+                if item.get('remote_fastq'):
+                    self.watch_remote_fastq(run_id)
+                elif item.get('remote_rerun', {}).get('after'):
+                    self.finish_remote_reassessment(run_id, error='工作台重启中断了模型复评，请重试。')
+                else:
+                    self.watch_remote_rerun(run_id)
 
     def sample_path(self, sample_id):
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", sample_id):
@@ -213,10 +239,259 @@ class Workbench:
         sample["pair"]["external_model_allowed"] = self.model.pair_review_allowed()
         return sample
 
+    def sample_context_source(self, sample_id, package=None):
+        try:
+            settings, rows = remote_fastq.configured_samples(self.root)
+        except (OSError, ValueError, TypeError, KeyError):
+            settings, rows = {}, []
+        registered = next(({**settings, **row} for row in rows if row['sample_id'] == sample_id), {})
+        identity = ('local', sample_id)
+        if package:
+            sample = package.pair(sample_id)['target']
+            identity = ('package', package.id, sample_id)
+            same_batch = value(sample, 'batch') and all(
+                value(sample, key) == registered.get(key) for key in ('batch', 'reference', 'control_id')
+            )
+            same_inputs = package.from_supercomputer and same_batch
+        elif registered:
+            sample = registered
+            same_inputs = True
+        else:
+            sample = {}
+            same_inputs = False
+            if sample_id == PAIR_TARGET and self.hospital_pair.folder.is_dir():
+                sample = {'control_id': PAIR_CONTROL}
+            else:
+                self.sample_path(sample_id)
+        if same_inputs:
+            identity = ('remote', sample_id, *(registered.get(key, '') for key in ('data', 'batch', 'reference', 'control_id')))
+        return SampleContext(self.root, identity), sample
+
+    def sample_context(self, sample_id, package_id=None, changes=None, image_id=None):
+        package = ResultPackage(self.root, package_id) if package_id else None
+        context, sample = self.sample_context_source(sample_id, package)
+        if image_id:
+            return context.image(image_id)
+        source = {key: value(sample, key) for key in SAMPLE_CONTEXT_FIELDS if value(sample, key)}
+        for key, alias in (('cell_type', 'cell_or_organoid_background'), ('target', 'biological_target')):
+            if value(sample, alias):
+                source.setdefault(key, value(sample, alias))
+        with self.lock:
+            record = context.read() if changes is None else context.save(changes)
+        review_path = f'/api/result-packages/{package.id}/{sample_id}/review' if package else None
+        return {'sample_id': sample_id, 'control_id': value(sample, 'control_id'), 'batch': value(sample, 'batch'),
+                'source': source, 'review_path': review_path, **record}
+
+    def result_package_allowed(self, case):
+        if (case.get('summary') or {}).get('data_source') == pair_review.DELIVERY_SCHEMA:
+            return case['source'] == 'supercomputer' and self.model.delivery_review_allowed()
+        return ((case['sample_id'], case['control_id']) == (PAIR_TARGET, PAIR_CONTROL)
+                and self.model.pair_review_allowed())
+
+    def supercomputer_connection(self):
+        with self.lock:
+            connection, settings = 'unavailable', None
+            login = self.supercomputer_login.status()
+            try:
+                remote = SupercomputerSSH(self.root)
+                settings = remote.settings
+                checking = login['phase'] not in ('connecting', 'waiting', 'cancelling')
+                connected = checking and remote.socket.is_socket() and remote.control('check')
+                connection = 'connected' if connected else 'disconnected'
+            except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+                pass
+            if settings is None:
+                if self.supercomputer_ssh_defaults is None:
+                    try:
+                        initial = legacy_ssh_settings()
+                        self.supercomputer_ssh_defaults = initial if initial['hostname'] != SSH_HOST else {}
+                    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+                        self.supercomputer_ssh_defaults = {}
+                settings = self.supercomputer_ssh_defaults
+        text = config_text(settings) if settings else f'Host {SSH_HOST}\n    HostName\n    User\n    Port 22'
+        directories, issue = (), ''
+        try:
+            directories = delivery_directories(read_config(self.root))
+        except FileNotFoundError:
+            issue = '请将团队的交付目录配置放到 .local/supercomputer_results.json。'
+        except (OSError, ValueError) as exc:
+            issue = str(exc)
+        return {'connection': connection, 'login': login, 'config': text, 'account': settings.get('user', ''),
+                'directories': directories, 'directory_issue': issue}
+
+    def check_ssh_can_change(self):
+        if self.supercomputer_sync.locked():
+            raise ValueError('超算交付包正在同步，完成后可切换连接。')
+        if any(run['status'] == 'remote_pending' and not run.get('remote_rerun', {}).get('after')
+               for run in self.runs.values()):
+            raise ValueError('超算作业还在运行或回传，请完成后再切换连接。')
+
+    def configure_supercomputer_ssh(self, text, connect=False):
+        settings = parse_ssh_config(text)
+        with self.lock:
+            try:
+                current = read_ssh_settings(self.root)
+            except (OSError, ValueError):
+                current = None
+            if connect and current is None:
+                try:
+                    current = legacy_ssh_settings()
+                except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+                    pass
+            if current != settings:
+                self.check_ssh_can_change()
+                self.supercomputer_login.configure(settings)
+            return self.supercomputer_login.start() if connect else self.supercomputer_login.status()
+
+    def disconnect_supercomputer_ssh(self, config=None):
+        with self.lock:
+            self.check_ssh_can_change()
+            if config is not None and config != self.supercomputer_connection()['config']:
+                raise ValueError('SSH 配置已更新，请确认当前账号后再断开。')
+            return self.supercomputer_login.disconnect()
+
+    def synchronize_supercomputer(self):
+        with self.lock:
+            if not self.supercomputer_sync.acquire(blocking=False):
+                raise ValueError('已有一次超算同步正在进行')
+        try:
+            remote = SupercomputerResults(self.root)
+            if not remote.socket.is_socket() or not remote.control('check'):
+                raise ValueError('超算未连接。请先连接 SSH，再刷新同步。')
+            return synchronize(self.root, remote)
+        except (OSError, KeyError, TypeError, subprocess.SubprocessError):
+            raise ValueError('暂时无法同步超算，请查看连接状态后重试。') from None
+        finally:
+            self.supercomputer_sync.release()
+
+    def supercomputer_fastq_status(self):
+        try:
+            inputs = remote_fastq.input_status(self.root)
+            error = ''
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            inputs = []
+            error = str(exc)
+        with self.lock:
+            recent = max((run for run in self.runs.values() if run.get('remote_fastq')),
+                         key=lambda run: run['created_at'], default=None)
+            return {'inputs': inputs, 'error': error, 'run': copy.deepcopy(recent)}
+
+    def start_remote_fastq(self, sample_id=None):
+        plan = remote_fastq.plan_inputs(self.root, sample_id)
+        if plan is None:
+            raise ValueError('请从样本库选择已登记首轮输入的样本')
+        with self.lock:
+            for run in self.runs.values():
+                if run['status'] == 'remote_pending':
+                    if run.get('remote_fastq') and all(run['remote_fastq']['plan'].get(k) == v for k, v in plan.items()):
+                        return self.get_run(run['id'])
+                    raise ValueError('请等待当前超算作业结束')
+            for package_id in package_ids(self.root):
+                folder = self.root / PACKAGE_HOME / package_id
+                if supercomputer_source(folder) and any(row['sample_id'] == plan['target']
+                                                        for row in ResultPackage(self.root, package_id).targets()):
+                    raise ValueError('样本库已有这份超算交付，可直接打开结果。')
+            remote = SupercomputerResults(self.root)
+            if not remote.control('check'):
+                raise ValueError('超算未连接。请先完成 SSH 登录。')
+            run_id, at = 'run-' + uuid.uuid4().hex[:12], now()
+            message = '正在检查已有交付和双端 FASTQ。'
+            item = {'id': run_id, 'mode': 'supercomputer_fastq', 'name': '超算首轮计算 · 双端 FASTQ',
+                    'sample_id': plan['target'], 'status': 'remote_pending', 'created_at': at,
+                    'updated_at': at, 'message': message, 'events': [{'at': at, 'message': message}],
+                    'actual_model_requests': 0, 'remote_fastq': {
+                        'plan': {**plan, 'run_id': run_id}, 'ssh_identity': remote.identity,
+                        'phase': 'checking', 'stages_complete': 0,
+                    }}
+            self.save(item)
+            self.runs[run_id] = item
+        self.watch_remote_fastq(run_id)
+        return self.get_run(run_id)
+
+    def watch_remote_fastq(self, run_id):
+        threading.Thread(target=self.drive_remote_fastq, args=(run_id,), daemon=True).start()
+
+    def drive_remote_fastq(self, run_id):
+        def progress(phase, message, status='remote_pending', result_package=None, **details):
+            with self.lock:
+                run = self.runs[run_id]
+                remote = run['remote_fastq']
+                if remote['phase'] == phase and not details and run['message'] == message:
+                    return
+                completed = {'submitting': 1, 'libraries': 2, 'downstream': 3, 'checksums': 4,
+                             'complete': 4, 'receiving': 4, 'received': 5}.get(phase, 0)
+                at = now()
+                remote.update(phase=phase, stages_complete=max(completed, remote.get('stages_complete', 0)), **details)
+                run.update(status=status, message=message, updated_at=at)
+                if result_package:
+                    run['result_package'] = result_package
+                run['events'].append({'at': at, 'message': message})
+                self.save(run)
+
+        initial = self.get_run(run_id)['remote_fastq']
+        job_id, prepared = initial.get('job_id'), initial.get('prepared', False)
+        try:
+            job = remote_fastq.FastqJob(self.root, initial['plan'], ssh_identity=initial['ssh_identity'])
+            while True:
+                try:
+                    if not job_id and not prepared:
+                        found = remote_fastq.find_existing_delivery(self.root, job.remote, initial['plan'])
+                        if found:
+                            progress('received', '已核对超算现有交付，可在样本库打开。', 'external_results_received',
+                                     result_package=found['package_id'], reused_delivery=True)
+                            return
+                        job.check_inputs()
+                        progress('submitting', '输入已核对，正在提交 Slurm。', prepared=True)
+                        prepared = True
+                    if not job_id:
+                        job_id = job.submit()
+                        progress('submitted', f'超算已接收首轮作业 {job_id}。', job_id=job_id)
+                    state = job.status(job_id)
+                    if state == 'COMPLETED':
+                        progress('receiving', '首轮计算完成，正在核对超算产物并登记摘要。')
+                        received = job.collect(job_id)
+                        count = received.get('checked_files')
+                        message = f'已核对交付清单中的 {count} 个文件，可在样本库复核。' if count else '首轮结果已核对，可在样本库打开。'
+                        progress('received', message, 'external_results_received', result_package=received['package_id'],
+                                 receipt=received['receipt'], bytes=received['bytes'], checked_files=count)
+                        return
+                    if state == 'CANCELLED':
+                        progress('cancelled', f'超算首轮作业 {job_id} 已停止。', 'cancelled')
+                        return
+                    if state == 'RUNNING':
+                        phase = job.phase(job_id)
+                        message = {'libraries': '正在质控、比对和生成轨道。',
+                                   'downstream': '正在找峰、生成热图和做峰注释及 Motif 分析。',
+                                   'checksums': '正在核对首轮产物的校验值。',
+                                   'complete': '产物已生成，正在等待 Slurm 确认。'}.get(phase, '首轮计算已开始。')
+                        progress(phase or state, message)
+                    elif state in ('PENDING', 'CONFIGURING', 'REQUEUED', 'RESIZING', 'COMPLETING', 'SUSPENDED', 'STAGE_OUT'):
+                        progress(state, f'首轮作业 {job_id} 状态为 {state}。')
+                    else:
+                        raise ValueError(f'首轮作业 {job_id} 状态为 {state}，请查看作业目录的日志。')
+                except (cluster.ConnectionUnavailable, SSHUnavailable) as exc:
+                    progress('reconnecting', str(exc))
+                time.sleep(20)
+        except (OSError, ValueError, KeyError, TypeError, csv.Error, subprocess.SubprocessError) as exc:
+            progress('failed', str(exc), 'failed')
+
     def result_package_case(self, package, sample_id):
         case = package.inspect(sample_id)
-        case['model_allowed'] = bool(case['summary'] and self.model.result_package_review_allowed(
-            package.id, sample_id, case['control_id']))
+        context, _ = self.sample_context_source(sample_id, package)
+        record = context.read()
+        case['experiment_verification'] = {key: record[key] for key in ('confirmed', 'revision', 'updated_at')}
+        if case['summary'] and record['confirmed']:
+            summary = case['summary']
+            case['summary'] = {**summary, 'experiment_context': {
+                **summary['experiment_context'], **dict.fromkeys(record['confirmed'], 'confirmed'),
+            }}
+        case['model_allowed'] = bool(case['summary'] and self.result_package_allowed(case))
+        case['remote_rerun_available'] = cluster.eligible(package, case)
+        with self.lock:
+            matches = [r for r in self.runs.values() if r.get('result_package') == package.id
+                       and r.get('sample_id') == sample_id and r.get('remote_rerun', {}).get('after')]
+            if matches:
+                case['remote_rerun_id'] = max(matches, key=lambda r: r['updated_at'])['id']
         if case.get('rerun'):
             try:
                 self.link_package_rerun(package.id, case)
@@ -270,27 +545,205 @@ class Workbench:
             self.runs[run_id] = item
         return self.get_run(run_id)
 
-    def create_result_package_review(self, package_id, sample_id):
+    def create_result_package_review(self, package_id, sample_id, *, parameter_trial=False, context_revision=None):
         package = ResultPackage(self.root, package_id)
         case = self.result_package_case(package, sample_id)
         if not case['summary']:
             raise ValueError(case['review_issue'])
         if not case['model_allowed']:
             raise ValueError('当前配对结果可在本地核对，外部模型使用范围尚未登记')
+        if parameter_trial and not case['remote_rerun_available']:
+            raise ValueError('这份交付包缺少可核对的超算找峰输入、软件或提交配置')
         if not self.model.status()['model_connected']:
             raise ValueError('请先完成模型连接检查')
+        verification = case['experiment_verification']
+        if context_revision is not None and context_revision != verification['revision']:
+            raise ValueError('实验信息已更新，请重新核对后发起复核')
+        reviewed_rerun_id = None
+        if (context_revision is not None and case.get('remote_rerun_id')
+                and case['summary']['data_source'] == pair_review.DELIVERY_SCHEMA):
+            previous = self.get_run(case['remote_rerun_id'])['remote_rerun']
+            prior_plan = previous.get('plan', {})
+            summary = case['summary']
+            baseline = {key: summary['comparison'][key] for key in ('peak_count', 'target', 'igg')}
+            if (prior_plan.get('source_digest') == package.supercomputer.get('digest')
+                    and prior_plan.get('before') == {**baseline, 'qvalue': summary['settings']['qvalue']}):
+                summary = {**summary, 'comparison': {**summary['comparison'], 'rerun': previous['after']}}
+                pair_review.validate_payload(summary, adaptive=True)
+                case = {**case, 'summary': summary}
+                reviewed_rerun_id = case['remote_rerun_id']
         with self.lock:
             if any(run.get('mode') in REAL_MODES and run['status'] in ('queued', 'running') for run in self.runs.values()):
                 raise ValueError('请等待当前任务结束后再复核')
             run_id, at = 'run-' + uuid.uuid4().hex[:12], now()
             item = {'id': run_id, 'mode': 'review', 'name': '导入结果 · 配对质控复核', 'sample_id': sample_id,
                     'result_package': package.id, 'status': 'queued', 'actual_model_requests': 0,
-                    'created_at': at, 'updated_at': at, 'message': '已核对本地结果包，正在准备模型复核。', 'events': []}
+                    'created_at': at, 'updated_at': at, 'message': '已核对本地结果包，正在准备模型复核。',
+                    'experiment_verification': verification, 'events': []}
+            if context_revision is not None:
+                item['name'] = '实验核对后 · 配对质控复核'
+            if reviewed_rerun_id:
+                item['reviewed_rerun_id'] = reviewed_rerun_id
+            elif case['remote_rerun_available']:
+                item.update(remote_proposal=True, parameter_trial=parameter_trial)
+                if parameter_trial:
+                    item['name'] = '超算交付包 · 参数对照试算建议'
             self.save(item)
             self.runs[run_id] = item
         threading.Thread(target=self.drive_track_review, args=(run_id, None, None),
                          kwargs={'package_case': case}, daemon=True).start()
         return self.get_run(run_id)
+
+    def decide_remote_rerun(self, run_id, accept):
+        if type(accept) is not bool:
+            raise ValueError('请选择接受参数或保留原结果')
+        run = self.get_run(run_id)
+        if run.get('remote_rerun') and accept:
+            return run
+        if not run.get('remote_proposal') or run['status'] != 'awaiting_rerun':
+            raise ValueError('这条运行没有待确认的超算调参建议')
+        with self.lock:
+            item = self.runs[run_id]
+            if item.get('remote_rerun') and accept:
+                return self.get_run(run_id)
+            if item['status'] != 'awaiting_rerun':
+                raise ValueError('这项建议已经处理')
+            at = now()
+            message = '已确认参数，正在提交超算重算。' if accept else '已选择保留首包结果。'
+            if accept:
+                package = ResultPackage(self.root, run['result_package'])
+                case = self.result_package_case(package, run['sample_id'])
+                verification = case['experiment_verification']
+                if (verification['updated_at'] and verification['revision'] !=
+                        run.get('experiment_verification', {}).get('revision')):
+                    raise ValueError('实验核对已更新，请按最新信息复核后提交重跑。')
+                plan = cluster.confirmed_plan(package, case, run)
+                identity = SupercomputerSSH(self.root).identity
+                item['remote_rerun'] = {'plan': plan, 'confirmed_at': at, 'phase': 'submitting', 'ssh_identity': identity}
+            item.update(status='remote_pending' if accept else 'completed_review', updated_at=at, message=message,
+                        paired_rerun_accepted=accept)
+            item['track_review']['status'] = item['status']
+            item['events'].append({'at': at, 'message': message})
+            self.save(item)
+        if accept:
+            self.watch_remote_rerun(run_id)
+        return self.get_run(run_id)
+
+    def watch_remote_rerun(self, run_id):
+        threading.Thread(target=self.drive_remote_rerun, args=(run_id,), daemon=True).start()
+
+    def remote_rerun_progress(self, run_id, phase, message, *, status='remote_pending', **fields):
+        with self.lock:
+            item = self.runs[run_id]
+            remote, review = item['remote_rerun'], item['track_review']
+            if remote['phase'] == phase and item['message'] == message and item['status'] == status and not fields:
+                return
+            at = now()
+            remote.update(phase=phase, **fields)
+            if remote.get('after'):
+                remote['stages_complete'] = 4 if review.get('reassessment', {}).get('decision') else 3
+            else:
+                completed = {'submitted': 1, 'receiving': 2}.get(phase, 0)
+                remote['stages_complete'] = max(completed, remote.get('stages_complete', 0))
+            item.update(status=status, message=message, updated_at=at)
+            review['status'] = status
+            item['events'].append({'at': at, 'message': message})
+            self.save(item)
+
+    def drive_remote_rerun(self, run_id):
+        run = self.get_run(run_id)
+        remote = run['remote_rerun']
+        if remote.get('after'):
+            return self.reassess_remote_rerun(run_id)
+        job_id, plan = remote.get('job_id'), remote['plan']
+        try:
+            job = cluster.SlurmRerun(self.root, plan, ssh_identity=remote.get('ssh_identity', 'legacy'))
+            package = ResultPackage(self.root, run['result_package'])
+            while True:
+                try:
+                    if not job_id:
+                        job_id = job.submit()
+                        self.remote_rerun_progress(run_id, 'submitted', f'超算已接收作业 {job_id}。', job_id=job_id)
+                    state = job.status(job_id)
+                    if state == 'COMPLETED':
+                        self.remote_rerun_progress(run_id, 'receiving', f'作业 {job_id} 已完成，正在核对超算结果。')
+                        after = job.collect(job_id, package)
+                        self.remote_rerun_progress(run_id, 'reviewing', '超算产物已核对，正在复评前后变化。', after=after)
+                        break
+                    if state in ('PENDING', 'CONFIGURING', 'REQUEUED', 'REQUEUE_HOLD', 'RESIZING',
+                                 'RUNNING', 'COMPLETING', 'SUSPENDED', 'STAGE_OUT'):
+                        self.remote_rerun_progress(run_id, state, f'超算作业 {job_id} 的状态为 {state}。')
+                    else:
+                        raise ValueError(f'超算作业 {job_id} 状态为 {state}，请查看独立任务目录的 Slurm 日志。')
+                except (cluster.ConnectionUnavailable, SSHUnavailable) as exc:
+                    self.remote_rerun_progress(run_id, 'reconnecting', str(exc))
+                time.sleep(12)
+        except (ValueError, OSError, KeyError, TypeError, IndexError, csv.Error, subprocess.SubprocessError) as exc:
+            return self.remote_rerun_progress(run_id, 'failed', str(exc), status='failed')
+        self.reassess_remote_rerun(run_id)
+
+    def retry_remote_reassessment(self, run_id):
+        with self.lock:
+            run = self.get_run(run_id)
+            if not run.get('remote_rerun', {}).get('after'):
+                raise ValueError('超算重跑结果已回传并核对后，才可发起模型复评。')
+            if run['status'] == 'remote_pending' or run['track_review'].get('reassessment', {}).get('decision'):
+                return run
+            self.remote_rerun_progress(run_id, 'reviewing', '正在用已回传的统计重试模型复评。')
+        threading.Thread(target=self.reassess_remote_rerun, args=(run_id,), daemon=True).start()
+        return self.get_run(run_id)
+
+    def reassess_remote_rerun(self, run_id):
+        def sent():
+            with self.lock:
+                item = self.runs[run_id]
+                review = item['track_review']
+                review.setdefault('sent_summaries', []).append(payload)
+                count = review.get('model_requests_attempted', item.get('actual_model_requests', 0)) + 1
+                review['model_requests_attempted'] = item['actual_model_requests'] = count
+                self.save(item)
+
+        try:
+            run = self.get_run(run_id)
+            remote, evidence = run['remote_rerun'], run['track_review']['evidence']
+            plan, after = remote['plan'], remote['after']
+            package = ResultPackage(self.root, run['result_package'])
+            if not package.from_supercomputer or evidence.get('data_source') != pair_review.DELIVERY_SCHEMA:
+                raise ValueError('没有找到这项重跑对应的超算交付摘要。')
+            cluster.check_package(package, plan)
+            before = {key: evidence['comparison'][key] for key in ('peak_count', 'target', 'igg')}
+            if (plan['run_id'] != run_id or plan['target'] != run['sample_id'] or plan['qvalue'] != after['qvalue']
+                    or plan['before'] != {**before, 'qvalue': evidence['settings']['qvalue']}):
+                raise ValueError('回传统计与已确认的样本、原统计或找峰参数不一致。')
+            context, _ = self.sample_context_source(run['sample_id'], package)
+            record = context.read()
+            confirmations = {key: 'confirmed' if key in record['confirmed'] else 'unconfirmed' for key in pair_review.PENDING}
+            payload = {**evidence, 'comparison': {**evidence['comparison'], 'rerun': after},
+                       'experiment_context': {**evidence['experiment_context'], **confirmations}}
+            pair_review.validate_payload(payload, adaptive=True)
+            with self.lock:
+                self.runs[run_id]['track_review'].update(
+                    rerun=after, peak_executions=1,
+                    reassessment_verification={key: record[key] for key in ('confirmed', 'revision', 'updated_at')})
+            reply = self.model.review_pair(payload, on_request=sent, adaptive=True)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, csv.Error, subprocess.SubprocessError) as exc:
+            return self.finish_remote_reassessment(run_id, error=str(exc) or '模型复评未返回有效结果。')
+        self.finish_remote_reassessment(run_id, reply=reply)
+
+    def finish_remote_reassessment(self, run_id, *, reply=None, error=None):
+        with self.lock:
+            item = self.runs[run_id]
+            review = item['track_review']
+            review.update(rerun=item['remote_rerun']['after'], peak_executions=1)
+            if reply is not None:
+                review['reassessment'] = reply
+            if review.get('reassessment', {}).get('decision'):
+                review.pop('reassessment_error', None)
+                message = '超算重跑、结果回传和模型复评已完成。'
+            else:
+                review['reassessment_error'] = error or '模型未返回可用的复评意见。'
+                message = '超算结果已回传，可以查看前后对比。模型复评未完成，可重试。'
+            self.remote_rerun_progress(run_id, 'received', message, status='external_results_received')
 
     def setup(self):
         env = {}
@@ -843,6 +1296,29 @@ class Workbench:
     def resume_paired_rerun(self, run_id):
         return self.decide_paired_rerun(run_id, True)
 
+    def record_review_decision(self, run_id, accept):
+        if type(accept) is not bool:
+            raise ValueError('请选择接受或不接受模型建议')
+        with self.lock:
+            item = copy.deepcopy(self.runs.get(run_id, {}))
+            review = item.get('track_review', {})
+            response = review.get('reassessment') or review.get('answer') or {}
+            action = response.get('decision', {}).get('action')
+            if item.get('mode') != 'review' or item.get('status') != 'completed_review' or not action or action == 'tune_igg_qvalue':
+                raise ValueError('这条记录没有可确认的已完成复核建议')
+            previous = item.get('human_review')
+            if previous:
+                if previous['accepted'] != accept:
+                    raise ValueError('这条建议已记录人工决定')
+                return self.get_run(run_id)
+            at = now()
+            item.update(human_review={'accepted': accept, 'at': at}, updated_at=at)
+            message = '人工已接受模型建议。' if accept else '人工未接受模型建议。'
+            item.setdefault('events', []).append({'at': at, 'message': message})
+            self.save(item)
+            self.runs[run_id] = item
+        return self.get_run(run_id)
+
     def confirm_calculation_handoff(self, run_id):
         with self.lock:
             item = copy.deepcopy(self.runs.get(run_id, {}))
@@ -942,12 +1418,22 @@ class Workbench:
                 return run_id in self.cancelled
 
             if package_case is not None:
-                scope = (item['result_package'], sample_id, package_case['control_id'])
-                result = review_evidence(pair_review.SCHEMA, lambda: (package_case['summary'], package_case['evidence_sources']),
-                                         lambda: self.model.result_package_review_allowed(*scope), self.model.status,
-                                         lambda payload, sent: self.model.review_pair(payload, sent, result_package=scope),
+                summary = package_case['summary']
+                request = self.model.review_pair
+                if item.get('remote_proposal') or item.get('reviewed_rerun_id'):
+                    def request(payload, sent):
+                        return self.model.review_pair(payload, on_request=sent, adaptive=True,
+                                                      trial=item.get('parameter_trial', False))
+                result = review_evidence(summary['data_source'], lambda: (summary, package_case['evidence_sources']),
+                                         lambda: self.result_package_allowed(package_case), self.model.status,
+                                         request,
                                          lambda _, decision: package_case['comparison'] if decision['action'] == 'compare_igg' else None,
                                          cancelled, update)
+                if summary['data_source'] == pair_review.DELIVERY_SCHEMA:
+                    result['comparison'] = summary['comparison']
+                if (item.get('remote_proposal') and result['status'] == 'completed_review'
+                        and result['answer']['decision']['action'] == 'tune_igg_qvalue'):
+                    result['status'] = 'awaiting_rerun'
             elif item.get("paired_adaptive"):
                 pair = self.hospital_pair.sample()["pair"]
                 if resume:
@@ -1189,6 +1675,21 @@ class Workbench:
     def igv_inputs(self, run_id):
         run = self.get_run(run_id)
         sample_id = run["sample_id"]
+        if run.get('remote_rerun', {}).get('after'):
+            package = ResultPackage(self.root, run['result_package'])
+            view = package.inspect(sample_id)['view']
+            if not view:
+                raise ValueError('首包的信号轨道不可用')
+            original = [row for row in view['tracks'] if row['format'] == 'bigwig' or row['url'].endswith('/with-igg.bed')]
+            if len(original) != 3 or not original[-1]['url'].endswith('/with-igg.bed'):
+                raise ValueError('首包的两条轨道和带 IgG 峰尚未读全')
+            paths = [package.asset(sample_id, row['url'].rsplit('/', 1)[1])[0] for row in original]
+            original[-1] = {**original[-1], 'name': '重跑前候选峰', 'color': '#738095'}
+            after = {'name': '超算重跑后候选峰', 'format': 'bed', 'color': '#c97526',
+                     'url': f'/api/runs/{run_id}/artifacts/rerun.bed'}
+            rerun_bed = self.artifact(run_id, 'rerun.bed')[0]
+            view = package.peak_comparison_view(sample_id, view, paths[-1], rerun_bed, 'rerun')
+            return {**view, 'tracks': [*original, after]}, [*paths, rerun_bed]
         if run.get("paired_adaptive"):
             tuned, loci, qvalue = self.paired_igv_inputs(run)
             base = f"/api/samples/{PAIR_TARGET}/artifacts/"
@@ -1225,20 +1726,29 @@ class Workbench:
         ]
         return view, [path for _, _, _, _, path in tracks]
 
-    def igv_session(self, run_id):
+    def igv_session(self, run_id, origin=''):
         view, paths = self.igv_inputs(run_id)
-        reference = self.igv_reference_sizes()
+        if view.get('reference'):
+            run = self.get_run(run_id)
+            reference = ResultPackage(self.root, run['result_package']).asset(run['sample_id'], 'reference.chrom.sizes')[0]
+        else:
+            reference = self.igv_reference_sizes()
         genome = str(reference) if reference.is_file() else 'hg38'
         loci = view["loci"]
         session = Element('Session', genome=genome, locus=loci[0] if loci else 'All', version='8')
         resources = SubElement(session, 'Resources')
         for track, path in zip(view["tracks"], paths):
             kind = "bw" if track["format"] == "bigwig" else "bed"
-            SubElement(resources, "Resource", path=str(path), name=track["name"], type=kind)
+            location = origin + track['url'] if isinstance(path, RemoteFile) else str(path)
+            SubElement(resources, "Resource", path=location, name=track["name"], type=kind)
         return tostring(session, encoding='utf-8', xml_declaration=True)
 
     def artifact(self, run_id, name, round_index=None):
         item = self.get_run(run_id)
+        if item.get('remote_rerun'):
+            if not item['remote_rerun'].get('after') or round_index is not None or name not in cluster.FILE_TYPES:
+                raise ValueError('该超算产物尚未通过回传校验')
+            return cluster.result_file(self.root, item, name), cluster.FILE_TYPES[name]
         if item.get('paired_adaptive'):
             if name == FIGURE_NAME and round_index is None and item.get('rerun_figure'):
                 return rerun_dir(self.root, run_id) / FIGURE_DIR / name, 'image/png'
@@ -1345,7 +1855,7 @@ class Workbench:
 
 def handler_for(workbench, static_root):
     class Handler(BaseHTTPRequestHandler):
-        def send_file(self, path, mime, filename=None):
+        def send_file(self, path, mime, filename=None, *, inline=False):
             size, start, end = path.stat().st_size, 0, path.stat().st_size - 1
             partial = self.headers.get("Range")
             if partial:
@@ -1364,19 +1874,32 @@ def handler_for(workbench, static_root):
                     self.end_headers()
                     return
             length = max(0, end - start + 1)
+            remote = isinstance(path, RemoteFile)
+            if remote:
+                def blocks():
+                    for offset in range(start, start + length, READ_BLOCK):
+                        yield path.read_range(offset, min(READ_BLOCK, start + length - offset))
+
+                chunks = blocks()
+                first = path.read_range(0, 0) if self.command == "HEAD" or not length else next(chunks)
             self.send_response(206 if partial else 200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(length))
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Disposition", 'attachment; filename="' + (filename or path.name) + '"')
+            if not inline:
+                self.send_header("Content-Disposition", 'attachment; filename="' + (filename or path.name) + '"')
             if partial:
                 self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
             self.end_headers()
             if self.command == "HEAD":
                 return
             try:
+                if remote:
+                    for block in chain((first,), chunks):
+                        self.wfile.write(block)
+                    return
                 with path.open("rb") as stream:
                     stream.seek(start)
                     while length:
@@ -1385,8 +1908,8 @@ def handler_for(workbench, static_root):
                             break
                         self.wfile.write(data)
                         length -= len(data)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, RemoteFileUnavailable):
+                self.close_connection = True
 
         def do_HEAD(self):
             self.do_GET()
@@ -1406,7 +1929,7 @@ def handler_for(workbench, static_root):
             self.send_header("Referrer-Policy", "no-referrer")
             styles = "'self' 'unsafe-inline'" if igv_view else "'self'"
             images = "'self' data: blob:" if igv_view else "'self' data:"
-            self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src {styles}; img-src {images}; connect-src 'self'; base-uri 'none'")
+            self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src {styles}; img-src {images}; connect-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'")
             if filename:
                 self.send_header("Content-Disposition", 'attachment; filename="' + filename + '"')
             self.end_headers()
@@ -1415,13 +1938,30 @@ def handler_for(workbench, static_root):
 
         def do_GET(self):
             path = unquote(urlsplit(self.path).path)
+            loopback = {f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}'}
+            if (path.startswith(('/api/result-packages', '/api/runs/', '/api/supercomputer-results', '/api/sample-context/'))
+                    and self.headers.get('Host') not in loopback):
+                return self.send(403, {'error': '仅接受本地页面的请求'})
             try:
+                context = SAMPLE_CONTEXT_PATH.fullmatch(path)
+                if context:
+                    if context[3]:
+                        file, mime = workbench.sample_context(context[2], context[1], image_id=context[3])
+                        return self.send_file(file, mime, inline=True)
+                    return self.send(200, workbench.sample_context(context[2], context[1]))
                 if path == "/api/health":
                     return self.send(200, {"status": "ok", **workbench.setup()})
                 if path == "/api/samples":
                     return self.send(200, {"samples": workbench.samples()})
+                if path == '/api/supercomputer-results':
+                    return self.send(200, workbench.supercomputer_connection())
+                if path == '/api/supercomputer-results/fastq':
+                    return self.send(200, workbench.supercomputer_fastq_status())
                 if path == '/api/result-packages':
-                    return self.send(200, {'packages': package_ids(workbench.root)})
+                    packages = package_ids(workbench.root)
+                    return self.send(200, {'packages': packages, 'supercomputer_packages': [
+                        package_id for package_id in packages if supercomputer_source(workbench.root / PACKAGE_HOME / package_id)
+                    ]})
                 project = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/reports/project', path)
                 if project:
                     package = ResultPackage(workbench.root, project[1])
@@ -1442,6 +1982,13 @@ def handler_for(workbench, static_root):
                     package_id, sample_id, kind = table.groups()
                     file, filename = DownstreamResults(ResultPackage(workbench.root, package_id), sample_id).artifact(kind)
                     return self.send_file(file, 'text/tab-separated-values; charset=utf-8', filename=filename)
+                delivered = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/({PACKAGE_IDENTIFIER})/delivered/(package|target|igg)/([a-z0-9_]+)', path)
+                if delivered:
+                    package_id, sample_id, role, kind = delivered.groups()
+                    file = ResultPackage(workbench.root, package_id).delivery_asset(sample_id, role, kind)
+                    if not re.fullmatch(PACKAGE_IDENTIFIER, file.name):
+                        raise ValueError('交付文件名无效')
+                    return self.send_file(file, 'application/octet-stream', filename=file.name)
                 registered = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})(?:/({PACKAGE_IDENTIFIER})(?:/(igv-view|downstream|report|files/({PACKAGE_IDENTIFIER})))?)?', path)
                 if registered:
                     package_id, sample_id, action, filename = registered.groups()
@@ -1453,6 +2000,14 @@ def handler_for(workbench, static_root):
                         view = workbench.result_package_case(package, sample_id)['view']
                         if not view:
                             raise ValueError('当前结果包没有通过检查的轨道')
+                        rerun = parse_qs(urlsplit(self.path).query).get('comparison') == ['rerun']
+                        before, after = ('with-igg.bed', 'rerun.bed') if rerun else ('baseline.bed', 'with-igg.bed')
+                        available = {track['url'].rsplit('/', 1)[-1] for track in view['tracks']}
+                        if {before, after} <= available:
+                            view = package.peak_comparison_view(sample_id, view, package.asset(sample_id, before)[0],
+                                                                package.asset(sample_id, after)[0], 'rerun' if rerun else 'igg')
+                        elif rerun:
+                            raise ValueError('两轮候选峰尚未通过核对')
                         return self.send(200, view)
                     if action in ('downstream', 'report'):
                         downstream = DownstreamResults(package, sample_id).inspect()
@@ -1497,7 +2052,8 @@ def handler_for(workbench, static_root):
                 if igv_run:
                     run_id, action = igv_run.groups()
                     if action == "session":
-                        return self.send(200, workbench.igv_session(run_id), "application/xml; charset=utf-8",
+                        origin = f'http://127.0.0.1:{self.server.server_port}'
+                        return self.send(200, workbench.igv_session(run_id, origin), "application/xml; charset=utf-8",
                                          filename=run_id + "-igv.xml")
                     view, _ = workbench.igv_inputs(run_id)
                     return self.send(200, view)
@@ -1526,6 +2082,8 @@ def handler_for(workbench, static_root):
                     return self.send(200, (static_root / filename).read_bytes(), mime + "; charset=utf-8",
                                      igv_view=path == "/igv-view.html")
                 self.send(404, {"error": "页面不存在"})
+            except RemoteFileUnavailable as exc:
+                self.send(503, {"error": str(exc)})
             except ValueError as exc:
                 self.send(404, {"error": str(exc)})
             except (OSError, KeyError, TypeError):
@@ -1533,25 +2091,73 @@ def handler_for(workbench, static_root):
 
         def do_POST(self):
             host = self.headers.get("Host", "")
+            path = urlsplit(self.path).path
+            context = SAMPLE_CONTEXT_PATH.fullmatch(path)
             allowed_origins = {"http://127.0.0.1:" + str(self.server.server_port), "http://localhost:" + str(self.server.server_port)}
             if "http://" + host not in allowed_origins or self.headers.get("Origin", "http://" + host) not in allowed_origins:
                 return self.send(403, {"error": "仅接受本地页面的请求"})
+            if path.startswith('/api/supercomputer-results/ssh/') and self.headers.get("Origin") != "http://" + host:
+                return self.send(403, {"error": "请在当前本机工作台页面操作 SSH 登录。"})
+            if context and self.headers.get('Origin') != 'http://' + host:
+                return self.send(403, {'error': '请在本机工作台保存实验核对。'})
             if not self.headers.get("Content-Type", "").startswith("application/json"):
                 return self.send(415, {"error": "需要 JSON 请求"})
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 65536:
+                limit = MAX_CONTEXT_REQUEST if context and context[3] is None else 65536
+                if not 0 < length <= limit:
                     return self.send(413, {"error": "请求大小不受支持"})
                 payload = json.loads(self.rfile.read(length))
-                path = urlsplit(self.path).path
+                if context and context[3] is None:
+                    if not isinstance(payload, dict):
+                        raise ValueError('实验信息需要一组字段')
+                    return self.send(200, workbench.sample_context(context[2], context[1], payload))
                 if path == "/api/runs":
                     return self.send(201, workbench.create_run(payload))
-                package = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/({PACKAGE_IDENTIFIER})/(review|record-return)', path)
+                if isinstance(payload, dict) and path.startswith('/api/supercomputer-results/ssh/'):
+                    login = workbench.supercomputer_login
+                    action = path.removeprefix('/api/supercomputer-results/ssh/')
+                    if action in ('settings', 'connect') and set(payload) == {'config'}:
+                        return self.send(200, workbench.configure_supercomputer_ssh(payload['config'], connect=action == 'connect'))
+                    if action == 'connect' and not payload:
+                        return self.send(200, login.start())
+                    if action == 'connect' and set(payload) == {'command'}:
+                        return self.send(200, login.start(payload['command']))
+                    if action == 'disconnect' and not payload:
+                        return self.send(200, workbench.disconnect_supercomputer_ssh())
+                    if action == 'disconnect' and set(payload) == {'config'}:
+                        return self.send(200, workbench.disconnect_supercomputer_ssh(payload['config']))
+                    if action == 'respond' and set(payload) == {'prompt_id', 'response'}:
+                        return self.send(200, login.respond(payload['prompt_id'], payload['response']))
+                    if action == 'cancel' and not payload:
+                        return self.send(200, login.cancel())
+                    return self.send(400, {'error': 'SSH 登录参数无效。'})
+                if path == '/api/supercomputer-results/sync' and payload == {}:
+                    return self.send(200, workbench.synchronize_supercomputer())
+                if path == '/api/supercomputer-results/fastq' and isinstance(payload, dict) and (
+                        not payload or set(payload) == {'sample_id'} and isinstance(payload['sample_id'], str)):
+                    if self.headers.get('Origin') != "http://" + host:
+                        return self.send(403, {'error': '请在本机工作台提交首轮计算。'})
+                    return self.send(201, workbench.start_remote_fastq(payload.get('sample_id')))
+                package = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/({PACKAGE_IDENTIFIER})/(review|rerun-proposal|record-return)', path)
+                if (package and package[3] == 'review' and isinstance(payload, dict)
+                        and set(payload) == {'context_revision'}
+                        and isinstance(payload['context_revision'], str)
+                        and re.fullmatch(IMAGE_ID, payload['context_revision'])):
+                    return self.send(201, workbench.create_result_package_review(
+                        package[1], package[2], context_revision=payload['context_revision']
+                    ))
                 if package and payload == {}:
                     package_id, sample_id, action = package.groups()
                     if action == 'record-return':
                         return self.send(200, workbench.record_calculation_return(package_id, sample_id))
-                    return self.send(201, workbench.create_result_package_review(package_id, sample_id))
+                    return self.send(201, workbench.create_result_package_review(package_id, sample_id, parameter_trial=action == 'rerun-proposal'))
+                remote = re.fullmatch(r'/api/runs/(run-[0-9a-f]{12})/decide-remote-rerun', path)
+                if remote and isinstance(payload, dict) and set(payload) == {'accept'}:
+                    return self.send(200, workbench.decide_remote_rerun(remote[1], payload['accept']))
+                retry = re.fullmatch(r'/api/runs/(run-[0-9a-f]{12})/retry-remote-reassessment', path)
+                if retry and payload == {}:
+                    return self.send(200, workbench.retry_remote_reassessment(retry[1]))
                 if path == "/api/agent-chat":
                     return self.send(200, workbench.ask_sample_chat(payload))
                 if path == "/api/model/test":
@@ -1570,6 +2176,9 @@ def handler_for(workbench, static_root):
                 match = re.fullmatch(r"/api/runs/(run-[0-9a-f]{12})/decide-paired-rerun", path)
                 if match and isinstance(payload, dict) and set(payload) == {"accept"}:
                     return self.send(200, workbench.decide_paired_rerun(match[1], payload["accept"]))
+                match = re.fullmatch(r'/api/runs/(run-[0-9a-f]{12})/review-decision', path)
+                if match and isinstance(payload, dict) and set(payload) == {'accept'}:
+                    return self.send(200, workbench.record_review_decision(match[1], payload['accept']))
                 match = re.fullmatch(r"/api/runs/(run-[0-9a-f]{12})/replay-paired-rerun", path)
                 if match and payload == {}:
                     return self.send(201, workbench.replay_paired_rerun(match[1]))
@@ -1584,27 +2193,45 @@ def handler_for(workbench, static_root):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="本地 CUT&Tag 网页原型")
+    parser = argparse.ArgumentParser(description="本地 CUT&Tag 工作台")
     parser.add_argument("--port", type=int, default=8766)
-    parser.add_argument("--demo", action="store_true", help="安装随附的合成结果包，启动结果导入演示")
+    parser.add_argument("--demo", action="store_true", help="打开随发布版提供的合成交付包")
     args = parser.parse_args()
-    # Bind first. Restoring the run history can interrupt unfinished jobs.
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
-    except OSError as exc:
-        if exc.errno != errno.EADDRINUSE:
-            raise
-        parser.exit(1, f"端口 {args.port} 已占用。若工作台已启动，请打开 http://127.0.0.1:{args.port}/#workspace。\n")
-    try:
-        if args.demo:
-            install_demo_package(PROJECT_ROOT)
-        state = Workbench()
-        server.RequestHandlerClass = handler_for(state, PROJECT_ROOT / "web" / "dist")
-    except BaseException:
-        server.server_close()
-        raise
-    print("CUT&Tag workbench · local preview", flush=True)
-    route = "/#result-packages/synthetic-demo/synthetic-target" if args.demo else "/"
+    lock_path = PROJECT_ROOT / '.local/workbench.lock'
+    lock_path.parent.mkdir(mode=0o700, exist_ok=True)
+    # Acquire the workspace lock before restoring or interrupting any run.
+    with lock_path.open('a+', encoding='ascii') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            port = lock.read(12).strip()
+            location = f'请打开 http://127.0.0.1:{port}/#workspace。' if port.isdecimal() else ''
+            parser.exit(1, '当前目录已有工作台在运行。' + location + '\n')
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            parser.exit(1, f"端口 {args.port} 已占用。请用 --port 指定空闲端口。\n")
+        lock.seek(0)
+        lock.truncate()
+        lock.write(str(server.server_port))
+        lock.flush()
+        with server:
+            if args.demo:
+                try:
+                    install_demo_package(PROJECT_ROOT)
+                except (OSError, ValueError) as exc:
+                    parser.exit(1, f'合成交付包无法安装。{exc}\n')
+            serve_workbench(server, args.demo)
+
+
+def serve_workbench(server, demo):
+    state = Workbench(PROJECT_ROOT)
+    server.RequestHandlerClass = handler_for(state, PROJECT_ROOT / "web" / "dist")
+    print("CUT&Tag workbench", flush=True)
+    route = '/#result-packages/synthetic-demo/synthetic-target' if demo else '/'
     print(f"Local: http://127.0.0.1:{server.server_port}{route}", flush=True)
     print("本地工具、模型测试与受限 Agent 闭环。模型状态见接入设置。Ctrl+C 停止。", flush=True)
     try:
@@ -1612,6 +2239,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        state.supercomputer_login.cancel()
         for item in state.list_runs():
             if item.get("mode") in REAL_MODES and item["status"] in ("queued", "running"):
                 state.cancelled.add(item["id"])
@@ -1621,7 +2249,6 @@ def main():
                     state.cancel_preset_container(item)
                 if item.get("paired_adaptive") and (item.get("evidence_preparing") or item.get("track_review", {}).get("rerun_started")):
                     stop_container('cuttag-pair-' + item['id'][4:])
-        server.server_close()
 
 
 if __name__ == "__main__":
