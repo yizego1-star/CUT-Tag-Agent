@@ -1,6 +1,7 @@
 """Validate and report downstream results delivered in a local result package."""
 import csv
 import math
+import heapq
 from collections import defaultdict, deque
 from decimal import Decimal, InvalidOperation
 
@@ -12,12 +13,24 @@ DELIVERABLES = {
     'replicate_qc': '重复一致性',
     'consensus_peaks': '统一峰集',
     'counts': '原始片段计数矩阵',
+    'descriptive_peaks': '探索性区域比较',
     'diff_peaks': '组间差异峰',
     'peak_annotation': '峰注释',
     'motif_enrichment': 'Motif 富集',
     'pathway_enrichment': '通路富集（可选）',
 }
 TABLE_COLUMNS = {
+    'descriptive_peaks': (
+        'peak_id',
+        'chrom',
+        'start',
+        'end',
+        'count_A',
+        'count_B',
+        'CPM_A',
+        'CPM_B',
+        'CPM_B_minus_A',
+    ),
     'replicate_qc': ('sample_a', 'sample_b', 'correlation'),
     'diff_peaks': ('peak_id', 'log2FC', 'fdr'),
     'peak_annotation': ('peak_id', 'region', 'nearest_gene', 'distance_to_tss'),
@@ -113,10 +126,14 @@ class DownstreamResults:
                 'from_homer': declared}
 
     def table(self, kind, path, peaks):
-        if kind in ('counts', 'diff_peaks') and peaks is None:
+        if kind in ('counts', 'diff_peaks', 'descriptive_peaks') and peaks is None:
             raise ValueError('请先交付可核对的统一峰集 BED')
         preview, seen, count = [], set(), 0
         motif_rows = []
+        extremes = {'A': [], 'B': []}
+        summary = self.package.remote_index.get('exploration') if kind == 'descriptive_peaks' else None
+        directions = {'A': 0, 'B': 0, 'equal': 0}
+        totals = [0, 0]
         with path.open(encoding='utf-8-sig', newline='') as stream:
             reader = csv.reader(stream, delimiter='\t', strict=True)
             fields = next(reader, [])
@@ -150,6 +167,39 @@ class DownstreamResults:
                         if peak_id not in peaks or peak_id in seen or any(int(row[key]) < 0 for key in fields[1:]):
                             raise ValueError('峰编号重复、超出统一峰集或计数无效')
                         seen.add(peak_id)
+                    elif kind == 'descriptive_peaks':
+                        key = row['peak_id']
+                        if (
+                            key not in peaks
+                            or key in seen
+                            or not 0 <= int(row['start']) < int(row['end'])
+                            or min(int(row['count_A']), int(row['count_B'])) < 0
+                        ):
+                            raise ValueError('探索性结果的峰编号、坐标或计数无效')
+                        seen.add(key)
+                        for field in ('CPM_A', 'CPM_B'):
+                            numeric(row[field], 0, 1e6)
+                        if not math.isclose(
+                            float(row['CPM_B']) - float(row['CPM_A']), float(row['CPM_B_minus_A']), abs_tol=2e-9
+                        ):
+                            raise ValueError('CPM 变化与两列 CPM 不符')
+                        change = float(row['CPM_B_minus_A'])
+                        if summary:
+                            first, second = summary['effective_fragments']
+                            a, b = int(row['count_A']), int(row['count_B'])
+                            totals[0] += a
+                            totals[1] += b
+                            if (first < 1 or second < 1
+                                    or abs(float(row['CPM_A']) - a * 1e6 / first) > 1e-9
+                                    or abs(float(row['CPM_B']) - b * 1e6 / second) > 1e-9):
+                                raise ValueError('区域 CPM 与样本有效片段数不符')
+                            delta = b * first - a * second
+                            directions['B' if delta > 0 else 'A' if delta < 0 else 'equal'] += 1
+                        if change:
+                            top = extremes['A' if change < 0 else 'B']
+                            heapq.heappush(top, (abs(change), key, row))
+                            if len(top) > 3:
+                                heapq.heappop(top)
                     elif kind == 'diff_peaks':
                         if row['peak_id'] not in peaks:
                             raise ValueError('峰编号未在统一峰集登记')
@@ -179,9 +229,13 @@ class DownstreamResults:
                 count += 1
                 if len(preview) < PREVIEW_LIMIT:
                     preview.append([row[key] for key in shown])
-        if kind == 'counts' and seen != peaks:
+        if kind in ('counts', 'descriptive_peaks') and seen != peaks:
             raise ValueError('计数矩阵的峰编号未覆盖统一峰集')
         result = {'count': count, 'columns': shown, 'preview': preview}
+        if kind == 'descriptive_peaks':
+            if summary and (directions != summary['directions'] or totals != summary['counted_fragments']):
+                raise ValueError('区域比较与计算汇总不一致')
+            result['examples'] = [r for top in extremes.values() for _, _, r in sorted(top, reverse=True)]
         if kind == 'motif_enrichment':
             result['motif'] = self.motif_details(motif_rows, shown)
         return result
@@ -203,6 +257,10 @@ class DownstreamResults:
             return results
         results, peaks = [], None
         for kind, label in DELIVERABLES.items():
+            if kind == 'descriptive_peaks' and not self.registered(kind):
+                continue
+            if kind == 'replicate_qc' and self.registered('descriptive_peaks'):
+                label = '样本间信号相似度'
             entry = {'kind': kind, 'label': label}
             if not self.registered(kind):
                 results.append({**entry, 'status': 'missing'})

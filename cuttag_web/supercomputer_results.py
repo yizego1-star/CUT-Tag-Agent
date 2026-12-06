@@ -47,6 +47,7 @@ class SupercomputerResults(RemoteDirectory):
         super().__init__(root, directories[0], folder)
         self.additional_deliveries = directories[1:]
         self.task_directory = task_directory(config)
+        self.discover_published = config.get('publish_delivery') is True
 
     def completed_packages(self):
         listing = self.read_only('find -P . -mindepth 1 -maxdepth 2 -type f -name SHA256SUMS -print',
@@ -58,7 +59,18 @@ class SupercomputerResults(RemoteDirectory):
                 source = copy(self)
                 source.folder = folder
                 yield folder or 'results', source
-        for directory in self.additional_deliveries:
+        extra = list(self.additional_deliveries)
+        if self.discover_published and self.task_directory:
+            listing = self.read_only(
+                'find -P ../delivery -maxdepth 1 -type f -name "*_cuttag_run-*.tar.sha256" -printf "%f\\n"',
+                timeout=20,
+                error='无法读取并列交接目录',
+            )
+            for archive in sorted(listing.decode().splitlines()):
+                matched = re.search(r'_cuttag_(run-[0-9a-f]{12})\.tar\.sha256$', archive)
+                if matched:
+                    extra.append(f'{self.task_directory}/{matched[1]}/results')
+        for directory in dict.fromkeys(extra):
             source = copy(self)
             source.directory, source.folder = directory, ''
             if self.task_directory:
@@ -379,6 +391,9 @@ def receive_results(root, remote, *, complete=False, expected=None):
 
 
 def synchronize(root, remote):
+    from .supercomputer_comparison import sync_published
+    from .supercomputer_rerun import ConnectionUnavailable
+
     packages, errors = {}, []
     for name, source in remote.completed_packages():
         try:
@@ -386,7 +401,12 @@ def synchronize(root, remote):
             packages.setdefault(row['package_id'], row)
         except (OSError, ValueError, KeyError, csv.Error, subprocess.SubprocessError) as exc:
             errors.append({'folder': name, 'message': str(exc)})
-    return {'packages': list(packages.values()), 'errors': errors}
+    result = {'packages': list(packages.values()), 'errors': errors}
+    try:
+        sync_published(root, result)
+    except (OSError, ValueError, TypeError, KeyError, ConnectionUnavailable) as exc:
+        errors.append({'folder': '探索性比较', 'message': str(exc)})
+    return result
 
 
 def main():

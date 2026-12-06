@@ -430,9 +430,52 @@ function renderDeliveryFiles(result, prefix) {
   </section>`;
 }
 
+function renderExploration(data, prefix, frame) {
+  const [a, b] = data.samples;
+  const cpm = value => Number(value).toFixed(2);
+  const confounding = a.condition !== b.condition || a.batch !== b.batch;
+  const metrics = [
+    ["样本编号", s => s.sample_id],
+    ["处理条件", s => s.condition],
+    ["测序批次", s => s.batch],
+    ["有效片段", s => count(s.effective_fragments)],
+    ["候选峰", s => count(s.peak_count)],
+    ["落峰比例", s => percent(s.overlaps / s.effective_fragments)]
+  ];
+  return `<section class="library-section exploration-summary"><h2>${escape(data.target)} · ${escape(a.group)} 与 ${escape(b.group)}</h2>
+    <p>探索性比较，每组一份。正式差异峰等待独立重复确认。${confounding ? "两份样本的处理或批次有差别，也可能影响信号。" : ""}</p>
+    <div class="table-wrap"><table aria-label="比较样本"><thead><tr><th>样本</th><th>A · ${escape(a.group)}</th><th>B · ${escape(b.group)}</th></tr></thead>
+    <tbody>${metrics.map(([name, show]) => `<tr><th scope="row">${name}</th><td>${escape(show(a))}</td><td>${escape(show(b))}</td></tr>`).join("")}</tbody></table></div>
+    <p>共 ${count(data.consensus_peaks)} 个统一峰区间。按每百万有效片段计数（CPM）比较，${escape(a.group)} 较高的有 ${count(data.directions.A)} 个，${escape(b.group)} 较高的有 ${count(data.directions.B)} 个，两者相同的有 ${count(data.directions.equal)} 个。</p>
+    <p>10 kb 窗口信号相关系数 ${Number(data.spearman_10kb).toFixed(3)}，峰覆盖碱基的重叠比例（Jaccard）为 ${percent(data.peak_jaccard)}。</p>
+    <h3>各样本信号高出对方最多的区域</h3>
+    <p class="field-help">按 CPM 差值每侧最多展示 3 个区域。点位置可查看两条轨道。</p>
+    <div class="table-wrap"><table aria-label="探索性区域"><thead><tr><th>位置</th><th>${escape(a.group)} CPM</th><th>${escape(b.group)} CPM</th><th>B 减 A</th></tr></thead>
+    <tbody>${(data.examples || []).map((r, i) => `<tr><th scope="row"><button type="button" class="button secondary" data-explore-region="${i}" title="在轨道中查看">${escape(r.chrom)}:${count(Number(r.start) + 1)}–<wbr>${count(Number(r.end))}</button></th><td>${cpm(r.CPM_A)}</td><td>${cpm(r.CPM_B)}</td><td>${cpm(r.CPM_B_minus_A)}</td></tr>`).join("")}</tbody></table></div>
+    <div class="library-files"><a href="${prefix}/downstream/descriptive_peaks" download>下载全部区域比较</a><a href="${prefix}/downstream/counts" download>原始片段计数</a><a href="${prefix}/downstream/consensus_peaks" download>统一峰集 BED</a></div>
+    ${data.publication?`<details class="log-preview"><summary>已并列交付 · Slurm ${escape(data.job_id)}</summary><p style="overflow-wrap:anywhere">delivery/${escape(data.publication.archive)}<br>SHA-256 ${escape(data.publication.sha256)}</p></details>`:''}
+    </section><section class="library-section" id="exploration-tracks"><h3>两个样本的同尺度轨道</h3><div class="igv-view-area"><iframe class="igv-comparison" loading="lazy" src="${frame}" title="两组探索性比较的 IGV 轨道"></iframe></div></section>`;
+}
+
+async function loadContrasts() {
+  const node = $("#history-contrasts");
+  try {
+    const options = await api("/api/supercomputer-results/history-comparison");
+    node.hidden = !options.length;
+    node.innerHTML = '<h2>探索性比较</h2>' + options.map(r=>`<div class="library-section-heading"><p>${escape(r.label)}</p>
+      ${r.package_id ? `<a class="button secondary" href="#${resultPackageRoute(r.package_id,r.sample_id)}">查看比较</a>` :
+        r.run_id && r.status === 'remote_pending' ? `<a class="button secondary" href="#history/${escape(r.run_id)}">查看进度</a>` :
+        `<button class="button primary" data-history-contrast="${escape(r.contrast)}">让 Agent 比较</button>`}</div>`).join('');
+  } catch(error) {
+    node.hidden = false;
+    node.textContent = error.message;
+  }
+}
+
 function renderResultPackage(result, packageId) {
   const prefix = resultPackagePath(packageId, result.sample_id);
   const frame = `/igv-view.html?package=${encodeURIComponent(packageId)}&amp;sample=${encodeURIComponent(result.sample_id)}`;
+  if (result.exploration) return renderExploration(result.exploration,prefix,frame);
   const metrics = Object.entries(result.metrics);
   const settings = (result.intake?.samples || []).map(sample => sample.tss);
   const signal = result.intake?.signal;
@@ -496,6 +539,7 @@ function renderResultPackage(result, packageId) {
 }
 
 async function loadResultPackage(packageId, sampleId) {
+  loadContrasts();
   const request = ++state.packageLoad;
   const content = $("#result-package-content"), status = $("#result-package-status");
   content.innerHTML = "";
@@ -518,8 +562,10 @@ async function loadResultPackage(packageId, sampleId) {
       <select id="result-package-target" data-package="${escape(chosen)}">${targets.map(row => `<option value="${escape(row.sample_id)}" ${row.sample_id === selected ? "selected" : ""}>${escape(row.sample_id)}</option>`).join("")}</select></div>`);
     const result = await api(resultPackagePath(chosen, selected));
     if (request !== state.packageLoad) return;
+    if (result.exploration) content.querySelector('#result-package-target')?.closest('.field')?.remove();
     status.textContent = "已读取结果包。";
     content.insertAdjacentHTML("beforeend", renderResultPackage(result, chosen));
+    if (result.exploration && packageId) content.scrollIntoView({block:'start'});
   } catch (error) {
     if (request === state.packageLoad) status.textContent = error.message;
   }
@@ -1623,6 +1669,7 @@ sampleContextImages.addEventListener("click", event => {
 });
 
 const fieldConfirmations = {target: "target_antibody", antibody: "target_antibody",
+  group: "biological_replicates", cell_type: "biological_replicates",
   condition: "biological_replicates", biological_replicate: "biological_replicates"};
 sampleContextFields.addEventListener("input", event => {
   const key = fieldConfirmations[event.target.name];
@@ -2313,8 +2360,8 @@ function renderRun() {
       <p>${plan.samples.map(row => escape(row.sample_id)).join(" 与 ")}${job ? " · Slurm " + escape(job) : ""}</p></div>
       ${renderPhaseProgress("Agent 超算共同峰进度", done, 3, run.message,
         activeRun(run) ? "phase-current" : run.status === "failed" ? "phase-failed" : "")}
-      ${summary ? `<p>${count(summary.consensus_peaks)} 个共同峰区间 · ${escape(summary.comparison_label)}</p>` : ""}
-      ${run.result_package ? `<a class="button primary" href="#${resultPackageRoute(run.result_package, run.sample_id)}">打开共同峰结果包</a>` : ""}
+      ${summary ? `<p>${count(summary.consensus_peaks)} 个统一峰区间 · ${escape(summary.comparison_label)}</p>` : ""}
+      ${run.result_package ? `<a class="button primary" href="#${resultPackageRoute(run.result_package, run.sample_id)}">${plan.stage === "historical_comparison" ? "查看探索性比较" : "打开共同峰结果包"}</a>` : ""}
       ${reviewEvents(run, open ? ["review-events"] : [])}`;
     return;
   }
@@ -2407,6 +2454,7 @@ async function refreshRuns() {
     state.packageTargets = await loadPackageTargets().catch(() => state.packageTargets);
     renderSampleSelection();
   }
+  if (!$("#view-result-packages").hidden) loadContrasts();
   renderMode();
   renderRun();
   renderHistory();
@@ -2640,6 +2688,34 @@ document.addEventListener("submit", async (event) => {
 });
 
 document.addEventListener("click", async (event) => {
+  const region = event.target.closest("[data-explore-region]");
+  if (region) {
+    const section = $("#exploration-tracks");
+    const frame = section.querySelector('iframe');
+    const index = Number(region.dataset.exploreRegion);
+    const button = frame.contentDocument?.querySelectorAll('#igv-loci button')[index];
+    if (button) button.click();
+    else {
+      const url = new URL(frame.src);
+      url.searchParams.set('region',index);
+      frame.src = url.href;
+    }
+    section.scrollIntoView({block:'start'});
+    return;
+  }
+  const contrast = event.target.closest("[data-history-contrast]");
+  if (contrast) {
+    contrast.disabled = true;
+    try {
+      const run = await api("/api/supercomputer-results/history-comparison",{
+        method:"POST",body:JSON.stringify({contrast:contrast.dataset.historyContrast})});
+      state.runs=[run,...state.runs.filter(r=>r.id!==run.id)];
+      go("history/"+run.id);
+      schedulePoll();
+    } catch(error) { toast(error.message); }
+    finally { contrast.disabled=false; }
+    return;
+  }
   const navigation = event.target.closest("[data-view], [data-go]");
   if (navigation) return go(navigation.dataset.view || navigation.dataset.go);
   const context = event.target.closest("[data-sample-context]");

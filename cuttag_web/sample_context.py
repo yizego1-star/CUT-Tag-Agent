@@ -17,6 +17,7 @@ FIELDS = {
     'target': 120,
     'antibody': 160,
     'condition': 160,
+    'group': 120,
     'biological_replicate': 120,
     'notes': 1600,
 }

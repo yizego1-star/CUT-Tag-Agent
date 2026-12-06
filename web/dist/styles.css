@@ -326,6 +326,17 @@ summary { padding: 12px 0; color: var(--accent); font-size: 13px; }
 .library-section + .library-section { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 17px; }
 .library-section-heading, .library-review, .library-spikein li { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px 15px; }
 .library-section-heading .run-actions { margin: 0; }
+#history-contrasts .library-section-heading { align-items: center; padding: 9px 0; }
+#history-contrasts .library-section-heading + .library-section-heading { border-top: 1px solid var(--line); }
+.exploration-summary .table-wrap, .exploration-summary .library-files { margin-bottom: 12px; }
+.exploration-summary h3 { margin-top: 18px; }
+@media (max-width: 600px) {
+  .exploration-summary table { table-layout: fixed; }
+  .exploration-summary :is(th, td) { padding: 8px 4px; white-space: normal; overflow-wrap: anywhere; }
+  .exploration-summary table[aria-label="比较样本"] th:first-child { width: 23%; }
+  .exploration-summary table[aria-label="探索性区域"] th:first-child { width: 43%; }
+  .exploration-summary [data-explore-region] { display: block; width: 100%; height: auto; padding: 4px; white-space: normal; }
+}
 .motif-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 12px 0; }
 .motif-controls label { display: inline-flex; align-items: center; gap: 8px; }
 .motif-controls input[type="search"] { width: min(180px, 50vw); }

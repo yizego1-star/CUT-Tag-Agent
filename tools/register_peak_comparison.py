@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import tempfile
 from pathlib import Path
 
@@ -19,16 +20,41 @@ def register(root, record, *, runner=None):
     runner = runner or SlurmRerun(root, plan)
     if runner.status(job_id) != 'COMPLETED':
         raise ValueError('请等超算共同峰计数作业完成')
-    receipt = json.loads(runner.in_job('cat receipt.json', job_id))
+    receipt = json.loads(runner.in_job('test ! -L receipt.json; head -c 131072 receipt.json', job_id))
     summary = receipt['summary']
     original = [ResultPackage(root, package_id) for package_id in record['source_packages']]
     targets = [package.targets()[0] for package in original]
-    ids = [target['sample_id'] for target in targets]
-    ref = targets[0]['reference']
-    if (summary['job_id'] != job_id or ids != summary['sample_ids'] or
-            [package.supercomputer['digest'] for package in original] != summary['source_digests'] or
-            len(set(ids)) != 2 or any(target['reference'] != ref for target in targets)):
+    history = plan.get('stage') == 'historical_comparison'
+    ids = [target['sample_id'] for target in (plan['samples'] if history else targets)]
+    ref = plan['reference'] if history else targets[0]['reference']
+    if (
+        summary['job_id'] != job_id
+        or ids != summary['sample_ids']
+        or not history
+        and [package.supercomputer['digest'] for package in original] != summary['source_digests']
+        or len(set(ids)) != 2
+        or any(target['reference'] != ref for target in targets)
+    ):
         raise ValueError('共同峰包的作业、来源或样本和登记记录不符')
+    if history:
+        returned = summary['samples']
+        if (
+            len(returned) != 2
+            or summary['analysis'] != 'descriptive'
+            or summary['reference'] != ref
+            or summary['target'] != plan['target']
+            or summary['comparison_label'] != plan['comparison_label']
+            or sum(summary['directions'].values()) != summary['consensus_peaks']
+            or any(
+                any(sample.get(k) != v for k, v in expected.items())
+                for sample, expected in zip(returned, plan['samples'])
+            )
+            or [s['digest'] for s in returned] != summary['source_digests']
+            or any(not re.fullmatch('[a-f0-9]{64}', s['digest']) for s in returned)
+        ):
+            raise ValueError('探索性结果与提交的样品或比较设计不一致')
+    if plan.get('publish_delivery'):
+        summary['publication'] = runner.check_publication(job_id)
 
     # Shared outputs are listed at the package level and visible from either sample.
     rows = []
@@ -48,6 +74,34 @@ def register(root, record, *, runner=None):
         files = {**files, 'comparison.html': extra}
         add('comparison_report', 'comparison.html')
     samples, qc, peak_qc = [], [], []
+    if history:
+        add('descriptive_peaks', 'descriptive_peaks.tsv')
+        for s in summary['samples']:
+            sid, fragments = s['sample_id'], s['effective_fragments']
+            samples.append(
+                {**s, 'layout': 'paired-end', 'role': 'target', 'reference': ref, 'cell_type': s['group']}
+            )
+            qc.append({'sample_id': sid, 'effective_fragments': fragments})
+            peak_qc.append(
+                {
+                    'peak_set_id': 'without_IgG',
+                    'sample_id': sid,
+                    'peak_count': s['peak_count'],
+                    'overlapping_fragments': s['overlaps'],
+                    'total_fragments': fragments,
+                    'frip': s['overlaps'] / fragments,
+                }
+            )
+            add('coverage', f'{sid}.bw', sid, normalization='CPM', bin_bp='25')
+            add(
+                'baseline_peaks',
+                f'{sid}.bed',
+                sid,
+                peak_set_id='without_IgG',
+                peak_mode='narrow',
+                qvalue='0.05',
+                tool_version=s['macs3'],
+            )
     for package, sid in zip(original, ids):
         sample = package.pair(sid)['target']
         samples.append({**sample, 'control_id': '', 'notes': f'{summary["comparison_label"]}。原始交付包 {package.id}。'})
@@ -75,6 +129,20 @@ def register(root, record, *, runner=None):
     final = home / package_id
     if home.resolve() != home or final.resolve() != final:
         raise ValueError('工作台目录越界')
+    home.mkdir(parents=True, exist_ok=True)
+    if history and final.exists():
+        previous = ResultPackage(root, package_id).remote_index
+        groups = [sample['group'] for sample in summary['samples']]
+        views_current = all(
+            previous.get('cases', {}).get(sid, {}).get('view', {}).get('groups') == groups for sid in ids
+        )
+        if (
+            views_current
+            and previous.get('source') == source
+            and previous.get('files') == versions
+            and previous.get('exploration') == summary
+        ):
+            return {'package_id': package_id, 'sample_ids': ids, 'summary': summary, 'reused': True}
 
     with tempfile.TemporaryDirectory(prefix='.compare-', dir=home) as directory:
         staging = Path(directory)
@@ -85,22 +153,67 @@ def register(root, record, *, runner=None):
                  '该包统一使用无 IgG 候选峰。每份样本的完整质控和配对信息在各自的原交付包。', '',
                  *(f'- {package.id}' for package in original)]
         (folder / 'README.md').write_text('\n'.join(notes) + '\n', encoding='utf-8')
-        write_table(folder, 'samples.tsv', samples, 'batch', 'layout', 'condition', 'notes')
+        if history:
+            notes_raw = remote.read_only(
+                'test ! -L README.md; head -c 65536 README.md', timeout=20, error='说明暂不可读'
+            )
+            if hashlib.sha256(notes_raw).hexdigest() != files['README.md']['sha256']:
+                raise ValueError('比较说明校验失败')
+            (folder / 'README.md').write_bytes(notes_raw)
+        write_table(
+            folder,
+            'samples.tsv',
+            samples,
+            'batch',
+            'layout',
+            'condition',
+            'notes',
+            'target',
+            'antibody',
+            'cell_type',
+        )
         write_table(folder, 'run_manifest.tsv', rows, *MANIFEST_COLUMNS)
         write_table(folder, 'qc.tsv', qc, *QC_COLUMNS)
         write_table(folder, 'peak_qc.tsv', peak_qc)
         (folder / 'source.json').write_text(json.dumps(source) + '\n', encoding='utf-8')
         index = {'source': source, 'files': versions}
+        if history:
+            index['exploration'] = summary
         (folder / REMOTE_INDEX).write_text(json.dumps(index) + '\n', encoding='utf-8')
         package = ResultPackage(staging, package_id, remote=remote)
         checked = DownstreamResults(package, ids[0]).inspect()
         counts = {item['kind']: item['count'] for item in checked if item['status'] == 'ready'}
-        if counts != {'consensus_peaks': summary['consensus_peaks'], 'counts': summary['consensus_peaks'], 'replicate_qc': 1}:
+        expected_counts = {
+            'consensus_peaks': summary['consensus_peaks'],
+            'counts': summary['consensus_peaks'],
+            'replicate_qc': 1,
+        }
+        if history:
+            expected_counts['descriptive_peaks'] = summary['consensus_peaks']
+        if counts != expected_counts:
             raise ValueError(f'工作台共同峰、计数或一致性表未通过核对：{checked}')
         cases = {sid: package.inspect(sid) for sid in ids}
         for preview in cases.values():
-            if set(preview['metrics']) != {'baseline'} or len(preview['view']['tracks']) != 2 or not preview['images']:
+            if (
+                set(preview['metrics']) != {'baseline'}
+                or len(preview['view']['tracks']) != 2
+                or not history
+                and not preview['images']
+            ):
                 raise ValueError('工作台轨道、峰统计或热图未通过核对')
+        if history:
+            examples = next(row['examples'] for row in checked if row['kind'] == 'descriptive_peaks')
+            tracks = []
+            for sid, color in zip(ids, ('#244c6d', '#218981')):
+                for track in cases[sid]['view']['tracks']:
+                    label = 'CPM' if track['format'] == 'bigwig' else '候选峰'
+                    tracks.append({**track, 'name': sid + ' ' + label, 'color': color})
+            for case in cases.values():
+                case['view']['tracks'] = tracks
+                case['view']['groups'] = [sample['group'] for sample in summary['samples']]
+                if examples:
+                    case['view']['loci'] = [f'{r["chrom"]}:{int(r["start"]) + 1}-{r["end"]}' for r in examples]
+                case['exploration'] = {**summary, 'examples': examples}
         intake = PackageIntake(package)
         index.update(cases=cases, intakes={sid: intake.case(sid) for sid in ids},
                      downstream={sid: [{**entry, 'url': f'/api/result-packages/{package_id}/{sid}/downstream/{entry["kind"]}'}
@@ -111,7 +224,11 @@ def register(root, record, *, runner=None):
                 raise ValueError('对比包版本冲突')
             (folder / REMOTE_INDEX).replace(final / REMOTE_INDEX)
         else:
-            folder.rename(final)
+            try:
+                folder.rename(final)
+            except OSError:
+                if not final.exists() or ResultPackage(root, package_id).remote_index != index:
+                    raise
     return {'package_id': package_id, 'sample_ids': ids, 'summary': summary, 'validated': counts}
 
 

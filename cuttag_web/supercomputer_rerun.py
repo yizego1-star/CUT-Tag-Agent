@@ -87,7 +87,7 @@ def confirmed_plan(package, case, run):
 
 # Record intent before sbatch. If SSH drops, recover the same named job from
 # Slurm or the worker's receipt instead of issuing a second submission.
-SUBMIT = r'''
+SUBMIT = r"""
 set -euo pipefail
 umask 077
 src=$PWD
@@ -134,6 +134,12 @@ else
     mv worker.incoming worker.py
     printf -v command 'printf "%%s\\n" "$SLURM_JOB_ID" > worker.job; exec %q -B %q %q %q' \
         "$project/software/envs/analysis/bin/python" "$dir/worker.py" "$src" "$project/software/envs/analysis"
+    if [[ -n ${10:-} ]]; then
+        [[ -d "$project/delivery" && -w "$project/delivery" && ! -L "$project/delivery" && -w "$project" ]]
+        printf '%s' "${10}" | base64 -d > publish.py
+        printf -v command '(%s) && %q -IB publish.py > publication.tmp && mv publication.tmp publication.json' \
+            "$command" "$project/software/envs/analysis/bin/python"
+    fi
     touch submit.intent
     if ! id=$(sbatch --parsable --job-name="$run" --partition="$6" --nodes=1 --ntasks=1 --cpus-per-task="$7" \
             --mem="$8" --time="$9" --chdir="$dir" --output="$dir/slurm-%j.log" --error="$dir/slurm-%j.log" --wrap="$command"); then
@@ -146,7 +152,7 @@ fi
 printf '%s\n' "$id" > job.tmp
 mv job.tmp job.id
 cat job.id
-'''
+"""
 
 
 class SlurmRerun:
@@ -190,6 +196,9 @@ class SlurmRerun:
         encoded = base64.b64encode(json.dumps(p, sort_keys=True).encode()).decode()
         args = [source, settings['project'], settings['directory'], p['run_id'], encoded,
                 settings['partition'], settings['cpus'], settings['memory'], settings['time']]
+        if p.get('publish_delivery') is True or read_config(self.root).get('publish_delivery') is True:
+            publisher = Path(__file__).resolve().parents[1] / 'tools/slurm_publish_delivery.py'
+            args.append(base64.b64encode(publisher.read_bytes()).decode())
         answer = self.ssh(SUBMIT, args, data=data).decode().strip()
         if answer == 'RECOVERING':
             raise ConnectionUnavailable('正在核对原提交的 Slurm 作业编号。')
@@ -211,6 +220,27 @@ class SlurmRerun:
             'if [[ "$state" == COMPLETED && ! -s receipt.json ]]; then echo MISSING_RECEIPT; '
             'else printf "%s\\n" "$state"; fi', job_id).decode().strip().split()
         return state[0].rstrip('+') if state else 'PENDING'
+
+    def check_publication(self, job_id):
+        published = json.loads(self.in_job('test ! -L publication.json; head -c 4096 publication.json', job_id))
+        name, checksum = published['archive'], published['sha256']
+        if (
+            not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,239}\.tar', name)
+            or not name.endswith('_' + self.plan['run_id'] + '.tar')
+            or not re.fullmatch('[a-f0-9]{64}', checksum)
+            or published['bytes'] <= 0
+        ):
+            raise ValueError('交接归档回执无效')
+        self.in_job(
+            'cd -P -- "../../$3/delivery"; [[ ! -L "$4" && -f "$4" && ! -L "$4.sha256" '
+            '&& "$(cat -- "$4.sha256")" == "$5  $4" && "$(stat -c %s -- "$4")" == "$6" ]]',
+            job_id,
+            Path(self.plan['slurm']['project']).name,
+            name,
+            checksum,
+            published['bytes'],
+        )
+        return published
 
     def read(self, job_id, name, limit, stream=None):
         if name not in FILE_TYPES:

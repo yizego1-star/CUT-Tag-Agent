@@ -11,6 +11,7 @@ import subprocess
 import sys
 from itertools import zip_longest
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 
 TABLES = ('samples.tsv', 'run_manifest.tsv', 'qc.tsv', 'peak_qc.tsv', 'SHA256SUMS')
@@ -63,6 +64,161 @@ def count_lines(path):
         return sum(1 for _ in stream)
 
 
+def historical_sample(sample, sizes, tmp):
+    """Reuse a previously pair-filtered alignment. Derive every measurement from it."""
+    import numpy as np
+    import pysam
+    import pyBigWig
+
+    sid = sample['sample_id']
+    directory = Path(sample['history'])
+    if (
+        not directory.is_absolute()
+        or directory.name != sid
+        or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,107}', sid)
+    ):
+        raise ValueError('历史样本路径不匹配')
+    original = source_file(directory, f'bam/{sid}.hg38.filtered.bam')
+    index = source_file(directory, f'bam/{sid}.hg38.filtered.bam.bai')
+    if original.stat().st_size != sample['bam_bytes']:
+        raise ValueError('历史比对文件版本发生变化')
+    chroms = [
+        (row.split()[0], int(row.split()[1]))
+        for row in sizes.read_text().splitlines()
+        if re.fullmatch(r'chr([1-9]|1[0-9]|2[0-2]|X|Y)', row.split()[0])
+    ]
+    with pysam.AlignmentFile(original, 'rb') as bam:
+        if len(chroms) != 24 or any(bam.get_reference_length(c) != length for c, length in chroms):
+            raise ValueError('历史比对与标准包参考不符')
+    work = tmp / sid
+    work.mkdir()
+    selected = work / 'selected.bam'
+    log = work / 'prepare.log'
+    commands = []
+
+    def run(*args):
+        commands.append(list(map(str, args)))
+        with log.open('ab') as out:
+            subprocess.run(commands[-1], cwd=work, check=True, stdout=out, stderr=out)
+
+    start_stat = original.stat()
+    sample['digest'] = sha256(original)
+    sample['index_sha256'] = sha256(index)
+    run(
+        'samtools',
+        'view',
+        '-@',
+        '3',
+        '-b',
+        '-f',
+        '2',
+        '-F',
+        '2828',
+        '-q',
+        '30',
+        '-e',
+        'tlen != 0 && tlen >= -1000 && tlen <= 1000',
+        '-o',
+        selected,
+        original,
+        *(c for c, _ in chroms),
+    )
+    if original.stat().st_mtime_ns != start_stat.st_mtime_ns:
+        raise ValueError('历史比对读取期间发生变化')
+    run('samtools', 'index', '-@', '2', selected)
+    run(
+        'macs3',
+        'callpeak',
+        '-t',
+        selected,
+        '-f',
+        'BAMPE',
+        '-g',
+        'hs',
+        '-q',
+        '0.05',
+        '--keep-dup',
+        'all',
+        '-n',
+        'candidate',
+    )
+    peaks = work / 'peaks.bed'
+    regions = {c: [] for c, _ in chroms}
+    with (work / 'candidate_peaks.narrowPeak').open() as stream, peaks.open('w') as out:
+        for row in stream:
+            c, a, b = row.split()[:3]
+            regions[c].append((int(a), int(b)))
+            out.write(f'{c}\t{a}\t{b}\n')
+    bigwig = work / 'signal.bw'
+    seen = overlaps = 0
+    with pysam.AlignmentFile(selected, 'rb') as bam, pyBigWig.open(str(bigwig), 'w') as bw:
+        total = bam.mapped // 2
+        if not total or bam.mapped % 2:
+            raise ValueError('双端片段数异常')
+        bw.addHeader(chroms)
+        for c, length in chroms:
+            pairs = np.asarray(
+                [
+                    (r.reference_start, r.reference_start + r.template_length)
+                    for r in bam.fetch(c)
+                    if r.template_length > 0
+                ],
+                dtype=np.int64,
+            ).reshape(-1, 2)
+            seen += len(pairs)
+            start, end = pairs.T
+            if np.any(end > length):
+                raise ValueError('片段超出参考')
+            intervals = np.asarray(sorted(regions[c]), dtype=np.int64).reshape(-1, 2)
+            if len(intervals):
+                at = np.searchsorted(intervals[:, 0], end, side='left') - 1
+                overlaps += int(np.count_nonzero((at >= 0) & (np.maximum.accumulate(intervals[:, 1])[at] > start)))
+            n = (length + 24) // 25
+            delta = np.bincount(start // 25, minlength=n + 1) - np.bincount((end - 1) // 25 + 1, minlength=n + 1)
+            bins = np.cumsum(delta[:n])
+            boundaries = np.r_[0, np.flatnonzero(np.diff(bins)) + 1, n]
+            for i in range(0, len(boundaries) - 1, 100000):
+                left = boundaries[i : min(i + 100000, len(boundaries) - 1)]
+                right = boundaries[i + 1 : i + 1 + len(left)]
+                bw.addEntries(
+                    [c] * len(left),
+                    (left * 25).tolist(),
+                    ends=np.minimum(right * 25, length).tolist(),
+                    values=(bins[left] * (1e6 / total)).tolist(),
+                )
+    if seen != total:
+        raise ValueError('片段计数与比对读段不符')
+    sample.update(
+        peak_count=count_lines(peaks),
+        effective_fragments=total,
+        overlaps=overlaps,
+        commands=commands,
+        macs3=subprocess.check_output(['macs3', '--version'], text=True).strip(),
+    )
+    return {'reference': sizes, 'bam': selected, 'peaks': peaks, 'bigwig': bigwig}
+
+
+def descriptive_table(results, samples):
+    totals = [s['effective_fragments'] for s in samples]
+    directions = dict.fromkeys(['A', 'B', 'equal'], 0)
+    with (
+        (results / 'counts.tsv').open() as counts,
+        (results / 'consensus_peaks.bed').open() as peaks,
+        (results / 'descriptive_peaks.tsv').open('w') as out,
+    ):
+        next(counts)
+        out.write('peak_id\tchrom\tstart\tend\tcount_A\tcount_B\tCPM_A\tCPM_B\tCPM_B_minus_A\n')
+        for row, bed in zip_longest(counts, peaks):
+            key, a, b = row.split()
+            chrom, left, right, peak_id = bed.split()
+            if peak_id != key:
+                raise ValueError('区间与计数编号不一致')
+            x, y = int(a) * 1e6 / totals[0], int(b) * 1e6 / totals[1]
+            directions['A' if x > y else 'B' if y > x else 'equal'] += 1
+            out.write(f'{key}\t{chrom}\t{left}\t{right}\t{a}\t{b}\t{x:.9f}\t{y:.9f}\t{y - x:.9f}\n')
+    return directions
+
+
 def main(source, environment):
     job = Path.cwd()
     plan = json.loads((job / 'plan.json').read_text())
@@ -87,7 +243,13 @@ def main(source, environment):
     second = job.parent / second_run / 'results' if second_run else environment.parents[2] / 'results' / second_folder
     if second.resolve() != second:
         raise ValueError('第二份超算交付目录越界')
-    files = [delivery_files(directory, sample) for directory, sample in zip((source, second), samples)]
+    historical = plan.get('stage') == 'historical_comparison'
+    if historical:
+        sizes = source_file(source, 'reference/chrom.sizes')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            files = list(pool.map(lambda sample: historical_sample(sample, sizes, tmp), samples))
+    else:
+        files = [delivery_files(directory, sample) for directory, sample in zip((source, second), samples)]
     if files[0]['reference'].read_bytes() != files[1]['reference'].read_bytes():
         raise ValueError('两份交付的参考长度不一致')
     feature_counts = shutil.which('featureCounts')
@@ -121,7 +283,8 @@ def main(source, environment):
     for sid, sample_files, sample in zip(ids, files, samples):
         run(['samtools', 'quickcheck', '-v', sample_files['bam']])
         for key, suffix in (('bigwig', 'bw'), ('peaks', 'bed'), ('tss', 'tss.png')):
-            shutil.copyfile(sample_files[key], results / f'{sid}.{suffix}')
+            if key in sample_files:
+                shutil.copyfile(sample_files[key], results / f'{sid}.{suffix}')
         sorted_bed = tmp / f'{sid}.sorted.bed'
         run(['bedtools', 'sort', '-i', sample_files['peaks']], sorted_bed)
         if count_lines(sorted_bed) != sample['peak_count']:
@@ -220,6 +383,23 @@ def main(source, environment):
                'peak_jaccard': jaccard, 'spearman_10kb': correlation, 'correlation_bins': len(valid),
                'featureCounts': version_text,
                'comparison_label': plan['comparison_label'], 'job_id': os.environ['SLURM_JOB_ID']}
+    if historical:
+        summary.update(
+            samples=samples,
+            target=plan['target'],
+            reference=plan['reference'],
+            analysis='descriptive',
+            directions=descriptive_table(results, samples),
+        )
+        (results / 'README.md').write_text(
+            f'# {plan["target"]} 探索性比较\n\nA 为 {ids[0]}，B 为 {ids[1]}。{plan["comparison_label"]}。\n\n'
+            '复用历史成对过滤 BAM。在标准染色体按相同口径计算无 IgG 候选峰和 25 bp 片段 CPM 轨道。'
+            '两个样本的峰合并为统一计数区间。featureCounts 按双端片段计数，跨区间歧义片段单列。'
+            '区间 CPM 为区间计数除以该样本有效片段总数乘一百万。最后一列为 B 减 A。'
+            '每组一份，数值用于描述本次两个样本。正式检验待确认独立重复。\n',
+            encoding='utf-8',
+        )
+        (results / 'commands.json').write_text(json.dumps(commands, indent=2))
     (results / 'comparison.json').write_text(json.dumps(summary, ensure_ascii=False) + '\n', encoding='utf-8')
     (job / 'commands.json').write_text(json.dumps(commands, indent=2) + '\n', encoding='utf-8')
     inventory = {path.name: {'bytes': path.stat().st_size, 'sha256': sha256(path)} for path in sorted(results.iterdir())}

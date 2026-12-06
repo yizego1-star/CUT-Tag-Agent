@@ -19,10 +19,14 @@ async function loadBrowser() {
     `/api/runs/${encodeURIComponent(runId)}/igv-view`;
   const response = await fetch(path);
   if (!response.ok) throw new Error("IGV 轨道数据暂不可用");
-  const {loci, tracks, reference, comparison, peak_examples: examples = []} = await response.json();
+  const {loci, tracks, reference, comparison, groups, peak_examples: examples = []} = await response.json();
+  const region = Number(new URLSearchParams(location.search).get('region'));
   const visibleTracks = packageRerun ? rerunTracks(tracks) : tracks;
   const guide = document.querySelector("#igv-guide");
-  if (comparison) {
+  if (groups?.length === 2) {
+    guide.textContent = `蓝色为 ${groups[0]}，绿色为 ${groups[1]}。两条信号使用相同纵轴，各自下方是候选峰。`;
+    guide.hidden = false;
+  } else if (comparison) {
     const signals = visibleTracks.filter(track => track.format === "bigwig");
     const signalGuide = signals.length === 2 ? "上面蓝色是目标信号，绿色是 IgG 背景。" : "";
     guide.textContent = signalGuide + (comparison === "rerun"
@@ -35,7 +39,7 @@ async function loadBrowser() {
   const browser = await igv.createBrowser(document.querySelector("#igv-browser"), {
     loadDefaultGenomes:false,
     reference:reference || {id:"hg38", name:"Human GRCh38/hg38", format:"chromsizes", url:"/api/igv/hg38.chrom.sizes"},
-    locus:loci[0] || "chr1:1000000-1010000",
+    locus:loci[region] || loci[0] || "chr1:1000000-1010000",
     showIdeogram:false,
     showSVGButton:false,
     tracks:visibleTracks.map(track => ({...(track.format === "bigwig" ? signal : peaks), ...track})),
