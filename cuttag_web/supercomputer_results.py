@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from .downstream_results import DELIVERABLES
 from .delivery_reports import PACKAGE_REPORTS, SAMPLE_REPORTS
 from .package_intake import PackageIntake
-from .result_packages import IDENTIFIER, PACKAGE_HOME, TABLES, ResultPackage
+from .result_packages import IDENTIFIER, PACKAGE_HOME, TABLES, ResultPackage, value
 from .supercomputer_files import (
     CONFIG, REMOTE_INDEX, RemoteDirectory, delivery_directories, read_config, relative_path, task_directory,
 )
@@ -105,18 +105,20 @@ def write_table(folder, name, rows, *extra):
 
 def display_rows(samples, manifest, *, limit=DISPLAY_LIMIT):
     roles = {row['role']: row for row in samples}
-    if len(samples) != 2 or set(roles) != {'target', 'igg'}:
-        raise ValueError('当前只读接收只支持一份目标样本和它的匹配 IgG')
-    target, control = roles['target'], roles['igg']
-    if (target['control_id'] != control['sample_id'] or target['reference'] != control['reference']
-            or target['sample_id'] == control['sample_id']
+    if len(samples) != len(roles) or set(roles) not in ({'target'}, {'target', 'igg'}):
+        raise ValueError('超算交付需要一份目标样本，可同时登记它的匹配 IgG')
+    target, control = roles['target'], roles.get('igg')
+    if (value(target, 'control_id') != (control['sample_id'] if control else '')
+            or (control and (target['reference'] != control['reference']
+                             or target['sample_id'] == control['sample_id']))
             or any(not re.fullmatch(IDENTIFIER, row['sample_id']) for row in samples)):
         raise ValueError('超算样本表的目标、对照或参考不一致')
     ref, target_id = target['reference'], target['sample_id']
     track_ids = {row['sample_id'] for row in samples}
     required = {('', 'chrom_sizes'): 'reference/chrom.sizes', (target_id, 'tss_heatmap'): 'signal/TSS.heatmap.png'}
     required.update({(sid, 'coverage'): f'samples/{sid}/signal/{sid}.bw' for sid in track_ids})
-    required.update({(target_id, kind): f'peaks/{peak_set}.bed' for peak_set, kind in PEAK_KINDS.items()})
+    peak_kinds = PEAK_KINDS if control else {'without_IgG': PEAK_KINDS['without_IgG']}
+    required.update({(target_id, kind): f'peaks/{peak_set}.bed' for peak_set, kind in peak_kinds.items()})
     expected = {**required, **{(target_id, kind): name for kind, name in DOWNSTREAM_PATHS.items()}}
     report_paths = {(sid, artifact, f'samples/{sid}/{name.format(id=sid)}'): kind
                     for sid in track_ids for kind, (artifact, name, _) in SAMPLE_REPORTS.items()}
@@ -131,7 +133,9 @@ def display_rows(samples, manifest, *, limit=DISPLAY_LIMIT):
         elif artifact == 'bigwig' and sid in track_ids:
             kind = 'coverage'
         elif artifact == 'peaks' and sid == target_id and row['peak_set'] in PEAK_KINDS:
-            kind = PEAK_KINDS[row['peak_set']]
+            if row['peak_set'] not in peak_kinds:
+                raise ValueError('未登记匹配 IgG 的交付不能包含带 IgG 找峰')
+            kind = peak_kinds[row['peak_set']]
         elif artifact in DOWNSTREAM_PATHS and sid in ('', target_id):
             kind, sid = artifact, target_id
         elif (sid, artifact, row['path']) in report_paths:
@@ -236,6 +240,7 @@ def receive_results(root, remote, *, complete=False, expected=None):
                          ('artifact_type', 'sample_id', 'path', 'reference_id', 'peak_set', 'size_bytes'), 'run_manifest.tsv')
     first_pass_run = getattr(remote, 'first_pass_run', '')
     target, files = display_rows(samples, manifest, limit=2 * DISPLAY_LIMIT if first_pass_run else DISPLAY_LIMIT)
+    paired = len(samples) == 2
     if expected is not None:
         target_row = next(row for row in samples if row['role'] == 'target')
         if (target, target_row['control_id'], target_row['reference']) != expected:
@@ -336,7 +341,9 @@ def receive_results(root, remote, *, complete=False, expected=None):
         source_manifest = PACKAGE_REPORTS['source_manifest'][1]
         (folder / source_manifest).write_bytes(metadata['run_manifest.tsv'])
         qc = read_rows(metadata['qc.tsv'], TABLES['qc.tsv'], 'qc.tsv')
-        write_table(folder, 'samples.tsv', samples, 'batch', 'layout')
+        context_fields = ('cell_type', 'target', 'antibody', 'condition', 'biological_replicate', 'notes')
+        write_table(folder, 'samples.tsv', samples, 'batch', 'layout',
+                    *(key for key in context_fields if any(key in row for row in samples)))
         write_table(folder, 'run_manifest.tsv', files, *MANIFEST_COLUMNS)
         write_table(folder, 'qc.tsv', qc, *QC_COLUMNS)
         write_table(folder, 'peak_qc.tsv', peak_qc)
@@ -345,8 +352,9 @@ def receive_results(root, remote, *, complete=False, expected=None):
         index_path.write_text(json.dumps(index), encoding='utf-8')
         package = ResultPackage(staging_root, package_id, remote=remote)
         case = package.inspect(target)
-        if ((complete and not case['summary']) or set(case['metrics']) != {'baseline', 'comparison'}
-                or len(case['view']['tracks']) != 4 or not case['images']):
+        expected_metrics = {'baseline', 'comparison'} if paired else {'baseline'}
+        if ((complete and paired and not case['summary']) or set(case['metrics']) != expected_metrics
+                or len(case['view']['tracks']) != len(samples) + len(expected_metrics) or not case['images']):
             raise ValueError('展示文件或峰统计未通过本地工作台校验')
         index.update(case=case, intake=PackageIntake(package).case(target))
         index_text = json.dumps(index, ensure_ascii=False).encode('utf-8')

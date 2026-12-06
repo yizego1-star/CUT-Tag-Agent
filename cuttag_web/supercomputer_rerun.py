@@ -13,8 +13,8 @@ from pathlib import Path, PurePosixPath
 from . import hospital_pair_review as review
 from .package_intake import software_versions
 from .pipeline import sha256
-from .result_packages import IDENTIFIER, chrom_sizes, peak_bed
-from .supercomputer_files import REMOTE_INDEX, RemoteDirectory, RemoteFile, read_config, read_index, task_directory
+from .result_packages import IDENTIFIER, ResultPackage, chrom_sizes, peak_bed
+from .supercomputer_files import REMOTE_INDEX, RemoteDirectory, RemoteFile, SSHUnavailable, read_config, read_index, task_directory
 from .supercomputer_results import DISPLAY_LIMIT, TABLE_LIMIT, SupercomputerResults, relative_path
 
 
@@ -316,14 +316,27 @@ def result_file(root, run, name):
     remote = run['remote_rerun']
     folder = root / OUTPUT / run['id']
     path = folder / name
+    plan = remote['plan']
     if path.resolve() != path:
         raise ValueError('超算回传文件路径无效')
     if path.is_file():
         return path
     if not (folder / REMOTE_INDEX).is_file():
-        raise ValueError('超算回传文件不可用')
+        if not remote.get('after') or not remote.get('job_id') or plan['run_id'] != run['id']:
+            raise ValueError('超算回传文件不可用')
+        try:
+            package = ResultPackage(root, plan['package_id'])
+        except ValueError as exc:
+            raise SSHUnavailable('请连接超算并刷新同步，恢复这条重算记录的首包索引。') from exc
+        try:
+            job = SlurmRerun(root, plan, ssh_identity=remote.get('ssh_identity', 'legacy'))
+            if job.collect(remote['job_id'], package) != remote['after']:
+                raise ValueError('超算重算产物与已验收记录不一致')
+        except ConnectionUnavailable as exc:
+            raise SSHUnavailable(str(exc)) from exc
+        if path.is_file():
+            return path
     index = read_index(folder / REMOTE_INDEX)
-    plan = remote['plan']
     source = index['source']
     expected = f"{plan['slurm']['directory']}/{run['id']}"
     if (source['directory'] != expected or source.get('folder') or index['after'] != remote['after']

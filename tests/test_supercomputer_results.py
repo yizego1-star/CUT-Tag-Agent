@@ -258,6 +258,27 @@ class SupercomputerResultsTest(unittest.TestCase):
         self.assertTrue(receive_results(self.root, self.source)['reused'])
         self.assertEqual(self.source.requests, requests)
 
+    def test_single_target_delivery_keeps_baseline_without_creating_a_pair(self):
+        files = self.source.files
+        files['samples.tsv'] = (b'sample_id\trole\tigg_sample_id\treference_id\tcondition\n'
+                                b'test-target\ttarget\t\thg38_noalt\tindependent-library\n')
+        for name in ('qc.tsv', 'peak_qc.tsv', 'run_manifest.tsv'):
+            files[name] = b''.join(line for line in files[name].splitlines(keepends=True)
+                                   if b'test-igg' not in line and b'with_IgG' not in line)
+        self.source.update_checksums()
+        incoming = receive_results(self.root, self.source, expected=('test-target', '', 'hg38_noalt'))
+        case = ResultPackage(self.root, incoming['package_id']).inspect('test-target')
+        self.assertEqual(set(case['metrics']), {'baseline'})
+        self.assertEqual(len(case['view']['tracks']), 2)
+        self.assertEqual(case['sample_metadata']['condition'], 'independent-library')
+        self.assertFalse(case['control_id'])
+        self.assertIsNone(case['summary'])
+
+        files['samples.tsv'] = files['samples.tsv'].replace(b'target\t\thg38', b'target\tother-igg\thg38')
+        self.source.update_checksums()
+        with self.assertRaisesRegex(ValueError, '对照或参考不一致'):
+            receive_results(self.root, self.source)
+
     def test_reads_only_the_requested_remote_range_and_reports_offline(self):
         config = self.root / CONFIG
         config.parent.mkdir()

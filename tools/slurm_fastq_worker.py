@@ -1,8 +1,9 @@
-"""Reproduce the verified CUT&Tag first pass in an independent Slurm directory."""
+"""Use the verified CUT&Tag recipe in an independent Slurm directory."""
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,39 @@ RECIPES = {
 EXPLICIT = ('analysis.explicit.txt', 'annotation.explicit.txt', 'sources/sources.tsv')
 TABLES = ('samples.tsv', 'run_manifest.tsv', 'qc.tsv', 'peak_qc.tsv', 'SHA256SUMS')
 
+BAM_SAMPLE_RECIPE = r'''#!/bin/bash
+set -euo pipefail
+s=$1
+[[ $s == "$T" ]]
+d=results/samples/$s
+w=tmp/$s
+mkdir -p "$d"/{qc/raw,qc/clean,alignment,signal,fragments} "$w"
+(cd "$DATA" && md5sum -c -- "${s}_1.fq.gz.md5" "${s}_2.fq.gz.md5") > "$d/qc/input_md5.txt"
+for report in fastp.json fastp.html fastp.log; do
+  cp -- "$BAM_HISTORY_SOURCE/qc/$report" "$d/qc/$report"
+done
+fastqc -t 2 --noextract --outdir "$d/qc/raw" "$DATA/${s}_1.fq.gz" "$DATA/${s}_2.fq.gz" > "$d/qc/raw.fastqc.log" 2>&1
+python workflow/r2/check_qc.py "$s" raw
+fastqc -t 2 --noextract --outdir "$d/qc/clean" "$w/${s}.R1.clean.fq.gz" "$w/${s}.R2.clean.fq.gz" > "$d/qc/clean.fastqc.log" 2>&1
+python workflow/r2/check_qc.py "$s" clean
+input="$BAM_HISTORY_SOURCE/bam/$s.hg38.sorted.bam"
+samtools quickcheck -v "$input"
+samtools view -H "$input" > results/provenance/source-alignment.header.sam
+samtools sort -n -@ 4 -m 1G -T "$w/name-sort" -u "$input" |
+  samtools fixmate -u - - |
+  samtools view -b -f 2 -F 2828 -e 'mapq >= 30 && [MQ] >= 30 && tlen != 0 && tlen >= -1000 && tlen <= 1000 && rname =~ "^chr([1-9]|1[0-9]|2[0-2]|X|Y)$"' -o "$w/name.bam" -
+bam="$d/alignment/$s.bam"
+samtools sort -@ 3 -m 800M -T "$w/sort" -o "$bam" "$w/name.bam"
+samtools quickcheck -v "$bam"
+samtools index -@ 2 "$bam"
+samtools flagstat "$bam" > "$d/alignment/flagstat.txt"
+bedtools bamtobed -bedpe -i "$w/name.bam" | awk 'BEGIN{OFS="\t"} $1!=$4 || $2<0 || $5<0 {exit 1} {s=($2<$5?$2:$5);e=($3>$6?$3:$6);if(e<=s || e-s>1000)exit 1;print $1,s,e}' | LC_ALL=C sort -T "$w" -S 1G -k1,1 -k2,2n -k3,3n | gzip -1c > "$d/fragments/$s.bed.gz"
+n=$(gzip -dc "$d/fragments/$s.bed.gz" | wc -l); first=$(samtools view -c -f 64 "$bam")
+[[ "$n" -gt 0 && "$n" -eq "$first" && $(samtools view -c "$bam") -eq $((2*n)) ]]
+echo "$n" > "$d/fragments/count.txt"
+bamCoverage -b "$bam" -o "$d/signal/$s.bw" --binSize 25 --normalizeUsing CPM --extendReads --samFlagInclude 64 --exactScaling -p 4 > "$d/signal/bamCoverage.log" 2>&1
+'''
+
 
 def sha256(path):
     digest = hashlib.sha256()
@@ -38,6 +72,33 @@ def checked_file(root, name):
     if path.resolve(strict=True) != path or not path.is_file() or not path.stat().st_size:
         raise ValueError(f'原文件不存在或超出已核对目录 {name}')
     return path
+
+
+def single_target_recipe(filename, script):
+    substitutions = {
+        'downstream.sh': (
+            ('for set in with_IgG without_IgG; do', 'for set in without_IgG; do'),
+            ('for s in "$T" "$C"; do', 'for s in "$T"; do'),
+            (' "results/samples/$C/signal/$C.bw" --samplesLabel "$T" "$C"', ' --samplesLabel "$T"'),
+        ),
+        'annotation.R': (('sets <- c("with_IgG","without_IgG")', 'sets <- c("without_IgG")'),),
+        'package.py': (
+            ('sets = ("with_IgG", "without_IgG")', 'sets = ("without_IgG",)'),
+            ('((t,"target",c),(c,"IgG",""))', '((t,"target",""),)'),
+            ('meta["sample_labels"] == [t,c]', 'meta["sample_labels"] == [t]'),
+            ('bins == [0,120,240]', 'bins == [0,120]'),
+            ('enumerate((t,c))', 'enumerate((t,))'),
+            ('len(rows_at(out/"peak_qc.tsv"))==4', 'len(rows_at(out/"peak_qc.tsv"))==1'),
+            ('f"目标文库 {t}；同批 IgG 对照 {c}。每组一份完整双端文库。"',
+             'f"目标文库 {t}。匹配 IgG 待确认。复用历史双端比对，按首包参数重新筛片段、找峰和绘制轨道。原工具版本见样本来源记录。"'),
+            ('peaks across both sets', 'peaks in the measured set'),
+        ),
+    }
+    for before, after in substitutions.get(filename, ()):
+        if before not in script:
+            raise ValueError(f'无法核对单目标配方 {filename}')
+        script = script.replace(before, after)
+    return script
 
 
 def prepare_recipes(job, project, plan):
@@ -79,6 +140,8 @@ def prepare_recipes(job, project, plan):
             if replacements != 1:
                 raise ValueError('无法核对首轮交付表的批次和参考字段')
             script = re.sub(r'(?<=summary = \[)"#[^"\n]+"', '"# CUT&Tag 首轮计算"', script, count=1)
+        if plan.get('stage') == 'bam':
+            script = BAM_SAMPLE_RECIPE if filename == 'sample.sh' else single_target_recipe(filename, script)
         (version / filename).write_text(script, encoding='utf-8')
 
 
@@ -115,6 +178,48 @@ def run_step(job, variables, script, log, *args):
                        env=variables, cwd=job, check=True, stdout=stream, stderr=subprocess.STDOUT)
 
 
+def prepare_bam_source(job, data, plan):
+    sample = plan['target']
+    history = Path(plan['bam_history'])
+    if (history.resolve(strict=True) != history or history.name != sample
+            or history.parent.parent != data.parent or not history.parent.name.startswith('results_dedup_')):
+        raise ValueError('历史 BAM 目录与已核对的样本和测序项目不一致')
+    alignment = checked_file(history, f'bam/{sample}.hg38.sorted.bam')
+    if alignment.stat().st_size != plan['bam_bytes']:
+        raise ValueError('历史 BAM 大小与核对记录不一致')
+    report = checked_file(history, 'qc/fastp.json')
+    if report.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError('历史 fastp 记录超过读取上限')
+    fastp = json.loads(report.read_text(encoding='utf-8'))
+    arguments = shlex.split(fastp['command'])
+    scratch = job / 'tmp' / sample
+    scratch.mkdir(parents=True, exist_ok=True)
+    clean_reads = []
+    for mate, option in enumerate(('-i', '-I'), 1):
+        if arguments[arguments.index(option) + 1] != str(data / f'{sample}_{mate}.fq.gz'):
+            raise ValueError('历史比对和当前选用的 FASTQ 不是同一份测序交付')
+        name = f'{sample}.R{mate}.clean.fq.gz'
+        source_name = name if (history / 'clean' / name).is_file() else f'{sample}.R{mate}.fq.gz'
+        source = checked_file(history, f'clean/{source_name}')
+        alias = scratch / name
+        if not alias.is_symlink():
+            alias.symlink_to(source)
+        if alias.resolve(strict=True) != source:
+            raise ValueError('清理后读段链接与历史文库不匹配')
+        clean_reads.append(str(source))
+    for report_name in ('qc/fastp.html', 'qc/fastp.log'):
+        checked_file(history, report_name)
+    provenance = job / 'results/provenance'
+    provenance.mkdir(exist_ok=True)
+    atomic_json(provenance / 'bam_input.json', {'source_bam': str(alignment), 'bytes': plan['bam_bytes'],
+                 'clean_reads': clean_reads,
+                 'source_fastp_version': fastp['summary']['fastp_version'],
+                 'source_raw_read_pairs': fastp['summary']['before_filtering']['total_reads'] // 2,
+                 'source_batch': plan['batch'], 'reference': plan['reference'],
+                 'control': None, 'control_status': 'unconfirmed', 'sample_role': 'candidate_repeat'})
+    return str(history)
+
+
 def main():
     os.umask(0o077)
     job = Path.cwd()
@@ -122,13 +227,16 @@ def main():
     project = source.parent
     plan = json.loads((job / 'plan.json').read_text(encoding='utf-8'))
     job_id = os.environ['SLURM_JOB_ID']
+    stage = plan['stage']
     if (job.resolve() != job or job != project.with_name(project.name + '_agent_reruns') / plan['run_id']
             or source.resolve(strict=True) != source or env != project / 'software/envs/analysis'
-            or not re.fullmatch(r'run-[0-9a-f]{12}', job.name) or plan.get('stage') != 'fastq'):
+            or not re.fullmatch(r'run-[0-9a-f]{12}', job.name) or stage not in ('fastq', 'bam')):
         raise ValueError('超算输入或作业目录与首轮计划不匹配')
 
-    samples = (plan['target'], plan['control'])
-    if len(set(samples)) != 2 or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,107}', s) for s in samples):
+    if stage == 'bam' and plan['control']:
+        raise ValueError('本入口只接收一份历史目标 BAM')
+    samples = (plan['target'], plan['control']) if stage == 'fastq' else (plan['target'],)
+    if len(set(samples)) != len(samples) or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,107}', s) for s in samples):
         raise ValueError('目标与 IgG 样本名无效')
     inputs = {}
     account = Path(os.environ['HOME']).resolve(strict=True)
@@ -151,6 +259,8 @@ def main():
                 raise ValueError(f'FASTQ 校验文件与输入不匹配 {name}')
 
     variables = isolated_environment(job, project, env, inputs, plan)
+    if stage == 'bam':
+        variables['BAM_HISTORY_SOURCE'] = prepare_bam_source(job, data, plan)
     prepare_recipes(job, project, plan)
     # The FASTA is opened read-only with an existing index. SQLite and the
     # copied index are private to the job in case a tool opens them for writing.
@@ -181,7 +291,7 @@ def main():
         for path in files:
             out.write(f'{sha256(path)}  ./{path.relative_to(results)}\n')
     receipt = {
-        'run_id': plan['run_id'], 'job_id': job_id, 'target': samples[0], 'control': samples[1],
+        'run_id': plan['run_id'], 'job_id': job_id, 'target': samples[0], 'control': plan['control'],
         'reference': plan['reference'], 'source_job': plan['slurm']['source_job'], 'exit_code': 0,
         'recipe_sha256': RECIPES, 'metadata_sha256': {name: sha256(results / name) for name in TABLES},
     }

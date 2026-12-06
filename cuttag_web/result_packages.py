@@ -455,7 +455,7 @@ class ResultPackage:
 
     def inspect(self, sample_id):
         pair = self.pair(sample_id)
-        cached = self.remote_index.get('case', {})
+        cached = self.remote_index.get('cases', {}).get(sample_id) or self.remote_index.get('case', {})
         if cached.get('sample_id') == sample_id:
             return deepcopy(cached)
         ref = pair['target']['reference']

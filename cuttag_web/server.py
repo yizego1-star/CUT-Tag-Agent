@@ -3,6 +3,7 @@ import copy
 import csv
 import errno
 import fcntl
+import hashlib
 import json
 import re
 import shutil
@@ -39,6 +40,7 @@ from .supercomputer_files import (
 from .supercomputer_login import SupercomputerLogin
 from .supercomputer_results import SupercomputerResults, synchronize
 from .supercomputer_ssh import SSH_HOST, SupercomputerSSH, config_text, legacy_ssh_settings, parse_ssh_config, read_ssh_settings
+from . import supercomputer_comparison as remote_comparison
 from . import supercomputer_fastq as remote_fastq
 from . import supercomputer_rerun as cluster
 from .track_review import compare_evidence, make_qc_evidence, review_adaptive_pair, review_baseline, review_evidence
@@ -144,6 +146,8 @@ class Workbench:
             if item.get('status') == 'remote_pending':
                 if item.get('remote_fastq'):
                     self.watch_remote_fastq(run_id)
+                elif item.get('remote_comparison'):
+                    self.watch_remote_comparison(run_id)
                 elif item.get('remote_rerun', {}).get('after'):
                     self.finish_remote_reassessment(run_id, error='工作台重启中断了模型复评，请重试。')
                 else:
@@ -473,6 +477,87 @@ class Workbench:
                     progress('reconnecting', str(exc))
                 time.sleep(20)
         except (OSError, ValueError, KeyError, TypeError, csv.Error, subprocess.SubprocessError) as exc:
+            progress('failed', str(exc), 'failed')
+
+    def comparison_experiment(self, package, sample_id):
+        context, _ = self.sample_context_source(sample_id, package)
+        return context.read()['values']
+
+    def start_remote_comparison(self, package_id, sample_id, other_package):
+        package = ResultPackage(self.root, package_id)
+        plan, source_packages = remote_comparison.comparison_plan(package, sample_id, other_package, self.comparison_experiment)
+        with self.lock:
+            connection = SupercomputerSSH(self.root)
+            fingerprint = json.dumps([plan, source_packages, connection.identity], sort_keys=True).encode()
+            run_id = 'run-' + hashlib.sha256(fingerprint).hexdigest()[:12]
+            if run_id in self.runs:
+                return self.get_run(run_id)
+            if any(run['status'] == 'remote_pending' for run in self.runs.values()):
+                raise ValueError('请等待当前超算作业结束。')
+            if not connection.control('check'):
+                raise ValueError('超算未连接。请先完成 SSH 登录。')
+            at = now()
+            message = '两份交付的参考和计算口径已核对，Agent 正在提交超算。'
+            item = {'id': run_id, 'mode': 'supercomputer_comparison', 'name': '超算共同峰与片段计数',
+                    'sample_id': plan['samples'][0]['sample_id'], 'status': 'remote_pending',
+                    'created_at': at, 'updated_at': at, 'message': message,
+                    'events': [{'at': at, 'message': message}], 'actual_model_requests': 0,
+                    'remote_comparison': {'plan': {**plan, 'run_id': run_id}, 'source_packages': source_packages,
+                                          'ssh_identity': connection.identity, 'phase': 'submitting', 'stages_complete': 0}}
+            self.save(item)
+            self.runs[run_id] = item
+        self.watch_remote_comparison(run_id)
+        return self.get_run(run_id)
+
+    def watch_remote_comparison(self, run_id):
+        threading.Thread(target=self.drive_remote_comparison, args=(run_id,), daemon=True).start()
+
+    def drive_remote_comparison(self, run_id):
+        def progress(phase, message, status='remote_pending', *, result_package=None, **details):
+            with self.lock:
+                run = self.runs[run_id]
+                remote = run['remote_comparison']
+                if remote['phase'] == phase and run['message'] == message and not details:
+                    return
+                done = {'submitted': 1, 'receiving': 2, 'received': 3}.get(phase, 0)
+                at = now()
+                remote.update(phase=phase, stages_complete=max(done, remote['stages_complete']), **details)
+                run.update(status=status, message=message, updated_at=at)
+                if result_package:
+                    run['result_package'] = result_package
+                run['events'].append({'at': at, 'message': message})
+                self.save(run)
+
+        initial = self.get_run(run_id)['remote_comparison']
+        job_id = initial.get('job_id')
+        try:
+            job = remote_comparison.ComparisonJob(self.root, initial['plan'], ssh_identity=initial['ssh_identity'])
+            while True:
+                try:
+                    if not job_id:
+                        job_id = job.submit()
+                        progress('submitted', f'Agent 已提交 Slurm 作业 {job_id}。', job_id=job_id)
+                    state = job.status(job_id)
+                    if state == 'COMPLETED':
+                        progress('receiving', '超算计算完成，Agent 正在核对并登记共同峰、计数和一致性。')
+                        result = job.collect(job_id, initial['source_packages'])
+                        progress('received', '结果已回传，已核对共同峰、片段计数和一致性。', 'external_results_received',
+                                 result_package=result['package_id'], summary=result['summary'])
+                        return
+                    if state == 'CANCELLED':
+                        progress('cancelled', f'超算共同峰作业 {job_id} 已停止。', 'cancelled')
+                        return
+                    if state == 'RUNNING':
+                        progress('calculating', '超算正在用 BEDTools、featureCounts 和 deepTools 计算。')
+                    elif state in ('PENDING', 'CONFIGURING', 'REQUEUED', 'REQUEUE_HOLD', 'RESIZING',
+                                   'COMPLETING', 'SUSPENDED', 'STAGE_OUT'):
+                        progress('queued', f'正在等待超算作业 {job_id}，状态 {state}。')
+                    else:
+                        raise ValueError(f'超算共同峰作业 {job_id} 的状态为 {state}，请查看作业日志。')
+                except (cluster.ConnectionUnavailable, SSHUnavailable) as exc:
+                    progress('reconnecting', str(exc))
+                time.sleep(12)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, csv.Error, subprocess.SubprocessError) as exc:
             progress('failed', str(exc), 'failed')
 
     def result_package_case(self, package, sample_id):
@@ -2017,7 +2102,8 @@ def handler_for(workbench, static_root):
                         return self.send(200, report, 'text/markdown; charset=utf-8', filename=f'{package.id}-report.md')
                     if sample_id:
                         case = workbench.result_package_case(package, sample_id)
-                        return self.send(200, {**case, 'intake': PackageIntake(package).case(sample_id)})
+                        return self.send(200, {**case, 'intake': PackageIntake(package).case(sample_id),
+                                              'comparison_options': remote_comparison.options(package, sample_id, workbench.comparison_experiment)})
                     return self.send(200, {'package_id': package.id, 'targets': package.targets()})
                 if path == f"/api/samples/{PAIR_TARGET}/pair-evidence":
                     sample = workbench.paired_sample()
@@ -2139,6 +2225,13 @@ def handler_for(workbench, static_root):
                     if self.headers.get('Origin') != "http://" + host:
                         return self.send(403, {'error': '请在本机工作台提交首轮计算。'})
                     return self.send(201, workbench.start_remote_fastq(payload.get('sample_id')))
+                comparison = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/({PACKAGE_IDENTIFIER})/peak-comparison', path)
+                if comparison:
+                    if self.headers.get('Origin') != 'http://' + host:
+                        return self.send(403, {'error': '请在本机工作台提交共同峰计数。'})
+                    if not isinstance(payload, dict) or set(payload) != {'other_package'} or not isinstance(payload['other_package'], str):
+                        raise ValueError('请选择另一份超算交付包。')
+                    return self.send(201, workbench.start_remote_comparison(comparison[1], comparison[2], payload['other_package']))
                 package = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/({PACKAGE_IDENTIFIER})/(review|rerun-proposal|record-return)', path)
                 if (package and package[3] == 'review' and isinstance(payload, dict)
                         and set(payload) == {'context_revision'}

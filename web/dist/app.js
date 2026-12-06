@@ -31,7 +31,12 @@ const activeRun = (run) => ["running", "queued", "remote_pending"].includes(run?
 const needsRemoteReassessment = run => Boolean(run?.remote_rerun?.after && !run.track_review?.reassessment?.decision);
 const listedRun = (run) => activeRun(run) || !state.archivedRunIds.has(run.id);
 const runLabel = (run) => run.remote_rerun?.after ?
-  (activeRun(run) ? "模型复评中" : needsRemoteReassessment(run) ? "模型复评未完成" : "重跑与复评完成") : ({ remote_pending: run.remote_fastq ? "超算首算中" : "超算重算中", queued: run.mode === "demo" ? "等待演示" : "等待执行", running: ["review", "agent"].includes(run.mode) ? "Agent 运行中" : run.baseline_ready ? "质控复核中" : run.mode === "demo" ? "演示进行中" : "计算中", awaiting_rerun: "待你确认", awaiting_external_results: "待计算同学回传", external_results_received: run.remote_rerun || run.remote_fastq ? "超算结果已回传" : "已登记回传结果", completed_agent: "闭环完成", completed_review: run.paired_rerun_accepted === false ? "已保留原结果" : "复核完成", evidence_ready: "证据已整理", completed_pipeline: "基础分析完成", completed_spikein: "轨道已生成", completed_comparison: "两份轨道已生成", blocked_no_matched_igg: "无匹配 IgG，已停止找峰", completed: "计算完成", completed_demo: "演示完成", failed: "任务失败", timed_out: "已超时", cancelled: "已停止", interrupted: "已中断" }[run.status] || "未知状态");
+  (activeRun(run) ? "模型复评中" : needsRemoteReassessment(run) ? "模型复评未完成" : "重跑与复评完成") : ({
+    remote_pending: run.remote_comparison ? "超算共同峰计数中" : run.remote_fastq ? "超算首算中" : "超算重算中",
+    queued: run.mode === "demo" ? "等待演示" : "等待执行", running: ["review", "agent"].includes(run.mode) ? "Agent 运行中" : run.baseline_ready ? "质控复核中" : run.mode === "demo" ? "演示进行中" : "计算中",
+    awaiting_rerun: "待你确认", awaiting_external_results: "待计算同学回传",
+    external_results_received: run.remote_rerun || run.remote_fastq || run.remote_comparison ? "超算结果已回传" : "已登记回传结果",
+    completed_agent: "闭环完成", completed_review: run.paired_rerun_accepted === false ? "已保留原结果" : "复核完成", evidence_ready: "证据已整理", completed_pipeline: "基础分析完成", completed_spikein: "轨道已生成", completed_comparison: "两份轨道已生成", blocked_no_matched_igg: "无匹配 IgG，已停止找峰", completed: "计算完成", completed_demo: "演示完成", failed: "任务失败", timed_out: "已超时", cancelled: "已停止", interrupted: "已中断" }[run.status] || "未知状态");
 const runClass = (run) => activeRun(run) ? "running" : (["failed", "timed_out"].includes(run.status) || needsRemoteReassessment(run)) ? "failed" : run.status === "cancelled" ? "stopped" : run.status === "interrupted" ? "interrupted" : "";
 const scrollToRun = () => $("#current-run-panel").scrollIntoView({ behavior: "instant", block: "nearest" });
 const modelText = (value) => String(value || "").replace(/requested_bin_size/g, "目标窗口").replace(/bin_size/g, "窗口").replace(/reruns_left/g, "剩余重跑次数");
@@ -295,6 +300,7 @@ function renderPackageRerun(result, packageId, resultPage = false) {
 
 const peakSetNames = {with_IgG: "带 IgG", without_IgG: "无 IgG"};
 const downstreamColumns = {peak_set: "峰集", peak_id: "峰编号", chrom: "染色体", start: "起点", end: "终点",
+  sample_a: "样本 A", sample_b: "样本 B", correlation: "信号相关系数", peak_overlap: "峰覆盖重叠比例", contrast: "比较说明",
   region: "区域", nearest_gene: "邻近基因", nearest_gene_id: "基因编号", distance_to_tss: "距 TSS（bp）", motif: "Motif",
   fdr: "FDR（校正后）", p_value: "原始 P 值", log_p_value: "log P", matched_target_windows: "已匹配背景的目标窗口总数",
   consensus: "一致序列", target_windows: "目标命中窗口", target_percent: "目标命中比例",
@@ -475,6 +481,14 @@ function renderResultPackage(result, packageId) {
         <a class="button secondary" href="/api/result-packages/${encodeURIComponent(packageId)}/reports/project" download>下载项目报告</a>
       </div></div>
     ${result.intake?.design?.targets === 1 ? '<p class="field-help">本包只有一份目标样本。重复一致性和组间差异分析需要对应的分组与生物学重复。</p>' : ""}
+    ${result.comparison_options?.length ? `<form data-peak-comparison="${escape(prefix)}">
+      <div class="field"><label for="peak-comparison-target">选择另一份同靶点超算交付包</label>
+        <select id="peak-comparison-target" name="other_package" required><option value="">请选择样本</option>
+          ${result.comparison_options.map(item => `<option value="${escape(item.package_id)}">${escape(item.sample_id)}${item.batch ? " · " + escape(item.batch) : ""}</option>`).join("")}
+        </select></div>
+      <p class="field-help">Agent 用现有 BAM 和候选峰提交超算，回收共同峰、片段计数和一致性结果。</p>
+      <button class="button primary" type="submit">让 Agent 计算共同峰</button>
+      <p class="inline-error" role="alert" hidden></p></form>` : ""}
     <button class="button secondary" type="button" data-package-downstream="${escape(prefix)}" aria-controls="package-downstream-results">查看下游结果</button>
     <div id="package-downstream-results" aria-live="polite"></div>
     ${renderPackageSources(result.evidence_sources, prefix)}
@@ -2291,6 +2305,19 @@ function renderRun() {
   label.textContent = run ? (run.mode === "review" && activeRun(run) && !run.remote_rerun ? "复核中" : runLabel(run)) : "";
   label.className = "status " + (run ? runClass(run) : "");
   if (!run) return;
+  if (run.remote_comparison) {
+    const {plan, job_id: job, stages_complete: done, summary} = run.remote_comparison;
+    const open = content.dataset.runId === run.id && content.querySelector('details[data-detail="review-events"]')?.open;
+    content.dataset.runId = run.id;
+    content.innerHTML = `<div class="run-topline"><h3>${escape(run.name)}</h3>
+      <p>${plan.samples.map(row => escape(row.sample_id)).join(" 与 ")}${job ? " · Slurm " + escape(job) : ""}</p></div>
+      ${renderPhaseProgress("Agent 超算共同峰进度", done, 3, run.message,
+        activeRun(run) ? "phase-current" : run.status === "failed" ? "phase-failed" : "")}
+      ${summary ? `<p>${count(summary.consensus_peaks)} 个共同峰区间 · ${escape(summary.comparison_label)}</p>` : ""}
+      ${run.result_package ? `<a class="button primary" href="#${resultPackageRoute(run.result_package, run.sample_id)}">打开共同峰结果包</a>` : ""}
+      ${reviewEvents(run, open ? ["review-events"] : [])}`;
+    return;
+  }
   if (run.remote_fastq) {
     const {plan, job_id: job} = run.remote_fastq;
     const open = content.dataset.runId === run.id && content.querySelector('details[data-detail="review-events"]')?.open;
@@ -2342,7 +2369,7 @@ function renderHistory() {
     return;
   }
   const type = run => run.paired_adaptive ? "配对样本 Agent" : run.mode === "pipeline" ? (run.model_review_requested ? "FASTQ 分析与模型复核" : "基础分析 · " + (run.source === "fastq" ? "FASTQ" : "BAM")) :
-    ({ review: "模型复核", spikein: "Spike-in 轨道", preset: "模型预设", agent: "旧区域联通测试", coverage: "区域工具试跑", demo: "流程演示" }[run.mode] || "分析记录");
+    ({ review: "模型复核", supercomputer_comparison: "Agent 超算共同峰", spikein: "Spike-in 轨道", preset: "模型预设", agent: "旧区域联通测试", coverage: "区域工具试跑", demo: "流程演示" }[run.mode] || "分析记录");
   $("#history-content").innerHTML = filters + `<div class="table-wrap"><table class="history-table"><thead><tr><th scope="col">任务 / 样本</th><th scope="col">类型</th><th scope="col">创建时间</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody>${runs.map((run) => `<tr><td><span class="history-name">${escape(run.name)}</span><span class="table-secondary">${escape(run.sample_id)}</span></td><td>${type(run)}</td><td>${stamp(run.created_at)}</td><td><span class="status ${runClass(run)}">${runLabel(run)}</span></td><td><div class="history-row-actions"><button class="table-action" data-run="${escape(run.id)}" aria-label="查看记录：${escape(run.name)}">${run.status === "awaiting_rerun" ? "查看建议" : "查看记录"}</button><button class="table-action${state.showArchived ? "" : " history-delete"}" data-archive-run="${escape(run.id)}" data-archive="${!state.showArchived}" aria-label="${state.showArchived ? "恢复" : "删除"}${escape(run.name)}" ${state.archiving.has(run.id) ? "disabled" : ""}>${state.showArchived ? "恢复" : "删除"}</button></div></td></tr>`).join("")}</tbody></table></div>`;
 }
 
@@ -2374,7 +2401,7 @@ async function refreshRuns() {
   }
   const historyRun = state.runs.find(run => run.id === state.historyRunId);
   if (historyRun) state.historyRun = { ...state.historyRun, ...historyRun };
-  const returned = state.runs.find(run => run.remote_fastq && run.result_package &&
+  const returned = state.runs.find(run => (run.remote_fastq || run.remote_comparison) && run.result_package &&
     !state.packageTargets.some(target => target.packageId === run.result_package));
   if (returned) {
     state.packageTargets = await loadPackageTargets().catch(() => state.packageTargets);
@@ -2585,6 +2612,30 @@ $("#task-form").addEventListener("submit", async (event) => {
   } finally {
     state.busy = false;
     renderStartButton();
+  }
+});
+
+document.addEventListener("submit", async (event) => {
+  const form = event.target.closest("form[data-peak-comparison]");
+  if (!form) return;
+  event.preventDefault();
+  const button = form.querySelector('button[type="submit"]');
+  const error = form.querySelector("[role=alert]");
+  if (button.disabled) return;
+  button.disabled = true;
+  error.hidden = true;
+  try {
+    const run = await api(form.dataset.peakComparison + "/peak-comparison", {
+      method: "POST", body: JSON.stringify({other_package: new FormData(form).get("other_package")}),
+    });
+    state.runs = [run, ...state.runs.filter(item => item.id !== run.id)];
+    go("history/" + run.id);
+    schedulePoll();
+  } catch (failure) {
+    error.textContent = failure.message;
+    error.hidden = false;
+  } finally {
+    button.disabled = false;
   }
 });
 

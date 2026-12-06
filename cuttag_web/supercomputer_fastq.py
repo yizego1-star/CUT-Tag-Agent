@@ -134,7 +134,7 @@ class FastqJob(SlurmRerun):
     def check_inputs(self):
         remote = SupercomputerResults(self.root)
         remote.directory = self.plan['data']
-        names = [f'{sid}_{mate}.fq.gz' for sid in (self.plan['target'], self.plan['control']) for mate in (1, 2)]
+        names = [f'{sid}_{mate}.fq.gz' for sid in (self.plan['target'], self.plan['control']) if sid for mate in (1, 2)]
         files = remote.file_sizes([item for name in names for item in (name, name + '.md5')])
         for name in names:
             if not files.get(name) or not 0 < files.get(name + '.md5', 0) <= 1024:

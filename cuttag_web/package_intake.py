@@ -283,7 +283,7 @@ class PackageIntake:
 
     def case(self, sample_id):
         pair = self.package.pair(sample_id)
-        if intake := self.package.remote_index.get('intake'):
+        if intake := (self.package.remote_index.get('intakes', {}).get(sample_id) or self.package.remote_index.get('intake')):
             return deepcopy(intake)
         result = {'design': self.design(), 'samples': [self.sample(row['sample_id']) for row in pair.values()],
                   'software_versions': software_versions(self.package, sample_id)}

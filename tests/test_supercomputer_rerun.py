@@ -2,23 +2,27 @@ import hashlib
 import json
 import tempfile
 import unittest
+from copy import copy
+from http.server import ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 from unittest.mock import patch
+from urllib.request import Request, urlopen
 
 from cuttag_web import hospital_pair_review as review
 from cuttag_web import supercomputer_rerun as cluster
 from cuttag_web.model import ModelClient
 from cuttag_web.pipeline import sha256
 from cuttag_web.result_packages import ResultPackage
-from cuttag_web.server import Workbench
+from cuttag_web.server import Workbench, handler_for
 from cuttag_web.supercomputer_fastq import FastqJob, plan_inputs
 from cuttag_web.supercomputer_files import REMOTE_INDEX, RemoteDirectory
 from cuttag_web.supercomputer_results import CONFIG, receive_results
 from cuttag_web.supercomputer_ssh import SSH_SETTINGS
 from test_supercomputer_results import DisplaySource
+from tools.slurm_fastq_worker import prepare_bam_source
 
 
 class SlurmRerunTest(unittest.TestCase):
@@ -40,6 +44,7 @@ class SlurmRerunTest(unittest.TestCase):
                 source.files[path] = b'remote'
                 source.files['run_manifest.tsv'] += f'{kind}\t{sample}\t\thg38_noalt\t{path}\t6\n'.encode()
         source.update_checksums()
+        self.source = source
         saved = receive_results(self.root, source)
         self.package = ResultPackage(self.root, saved['package_id'])
         self.work = Workbench(self.root)
@@ -85,6 +90,30 @@ class SlurmRerunTest(unittest.TestCase):
         config.write_text(json.dumps(contents))
         with self.assertRaisesRegex(ValueError, '独立'):
             cluster.profile(self.root)
+
+    def test_legacy_clean_reads_are_linked_under_the_job_only(self):
+        data = self.root / 'libraries/delivery'
+        sample = 'test-target'
+        history = self.root / 'libraries/results_dedup_test' / sample
+        for name in ('bam', 'clean', 'qc'):
+            (history / name).mkdir(parents=True)
+        (history / f'bam/{sample}.hg38.sorted.bam').write_bytes(b'fixture')
+        (history / 'qc/fastp.json').write_text(json.dumps({
+            'command': f'fastp -i {data}/{sample}_1.fq.gz -I {data}/{sample}_2.fq.gz',
+            'summary': {'fastp_version': 'fixture', 'before_filtering': {'total_reads': 100}},
+        }))
+        for name in ('qc/fastp.log', 'qc/fastp.html', f'clean/{sample}.R1.fq.gz', f'clean/{sample}.R2.fq.gz'):
+            (history / name).write_bytes(b'fixture')
+        job = self.root / 'job'
+        (job / 'results').mkdir(parents=True)
+        plan = {'target': sample, 'bam_history': str(history), 'bam_bytes': 7,
+                'batch': 'delivery', 'reference': 'hg38_noalt'}
+        self.assertEqual(prepare_bam_source(job, data, plan), str(history))
+        for mate in (1, 2):
+            link = job / f'tmp/{sample}/{sample}.R{mate}.clean.fq.gz'
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), history / f'clean/{sample}.R{mate}.fq.gz')
+        self.assertEqual(len(list((history / 'clean').iterdir())), 2)
 
     def test_accepted_job_is_resumed_and_result_survives_review_failure(self):
         self.accept()
@@ -245,9 +274,18 @@ class SlurmRerunTest(unittest.TestCase):
             self.assertEqual(job.collect('200', self.package), after)
             self.assertEqual(transfer.call_count, 2)
             run = self.work.runs[self.id]
-            run['remote_rerun']['after'] = after
+            run['remote_rerun'].update(after=after, job_id='200')
             bed = self.work.artifact(self.id, 'rerun.bed')[0]
             self.assertEqual(bed.read_range(0, 4), b'chr1')
+
+            # Archived local results can be reopened from their original Slurm job.
+            dest.rename(self.root / 'archived-rerun')
+            with patch.object(cluster, 'SlurmRerun', return_value=job) as restore:
+                bed = self.work.artifact(self.id, 'rerun.bed')[0]
+                self.assertEqual(bed.read_range(0, 4), b'chr1')
+                self.assertEqual({path.name for path in dest.iterdir()}, {'receipt.json', 'peak_qc.tsv', REMOTE_INDEX})
+                restore.assert_called_once_with(self.root, plan, ssh_identity='legacy')
+            self.assertEqual(transfer.call_count, 4)
 
     def configure_fastq(self):
         path = self.root / CONFIG
@@ -257,6 +295,88 @@ class SlurmRerunTest(unittest.TestCase):
                                  'source_job': '100'}
         content['samples'] = [{'sample_id': 'test-target'}, {'sample_id': 'new-target'}]
         path.write_text(json.dumps(content))
+
+    def test_workbench_submits_receives_reviews_and_reruns_after_confirmation(self):
+        self.configure_fastq()
+        source = copy(self.source)
+        source.files = {name.replace('test-target', 'new-target'): data.replace(b'test-target', b'new-target')
+                        for name, data in self.source.files.items()}
+        source.update_checksums()
+        after = {'peak_count': 2, 'target': {'fragments': 100, 'frip': .18},
+                 'igg': {'fragments': 100, 'frip': .06}, 'qvalue': .1}
+
+        def model(payload, on_request, *, adaptive=False, trial=False):
+            on_request()
+            review.validate_payload(payload, adaptive=adaptive)
+            reassessing = payload['comparison'].get('rerun') is not None
+            action, qvalue = ('keep', None) if reassessing else ('tune_igg_qvalue', .1)
+            evidence = ['baseline', 'comparison.rerun.target.frip' if reassessing else 'comparison']
+            decision = {'action': action, 'qvalue': qvalue, 'bin_size': None, 'assessment': '测试比较',
+                        'reason': '依据计数比较目标和对照', 'evidence_used': evidence, 'missing_information': []}
+            return {'decision': review.validate_decision(decision, payload, adaptive=adaptive)}
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), handler_for(self.work, self.root)) as http:
+            serving = Thread(target=http.serve_forever, daemon=True)
+            serving.start()
+            origin = f'http://127.0.0.1:{http.server_port}'
+
+            def call(path, payload=None, status=200):
+                request = Request(origin + path, data=None if payload is None else json.dumps(payload).encode(),
+                                  headers={'Origin': origin, 'Content-Type': 'application/json'})
+                with urlopen(request, timeout=5) as reply:
+                    self.assertEqual(reply.status, status)
+                    return json.load(reply)
+
+            def finished(run_id, status):
+                deadline = monotonic() + 4
+                while monotonic() < deadline:
+                    run = call('/api/runs/' + run_id)
+                    if run['status'] == status:
+                        return run
+                    if run['status'] in ('failed', 'cancelled'):
+                        self.fail(run['message'])
+                    sleep(.02)
+                self.fail(f'运行未到达 {status}，当前状态为 {run["status"]}。')
+
+            try:
+                with patch('cuttag_web.server.SupercomputerResults.control', return_value=True), \
+                        patch('cuttag_web.server.remote_fastq.find_existing_delivery', return_value=None), \
+                        patch('cuttag_web.server.remote_fastq.FastqJob') as first_job, \
+                        patch.object(self.work.model, 'delivery_review_allowed', return_value=True), \
+                        patch.object(self.work.model, 'status', return_value={'model_connected': True}), \
+                        patch.object(self.work.model, 'review_pair', side_effect=model) as reviewed, \
+                        patch.object(cluster, 'SlurmRerun') as rerun_job:
+                    first, rerun = first_job.return_value, rerun_job.return_value
+                    first.submit.return_value, rerun.submit.return_value = '201', '202'
+                    first.status.return_value = rerun.status.return_value = 'COMPLETED'
+                    first.collect.side_effect = lambda job_id: {**receive_results(self.root, source), 'receipt': {'job_id': job_id}}
+                    rerun.collect.return_value = after
+
+                    run = call('/api/supercomputer-results/fastq', {'sample_id': 'new-target'}, 201)
+                    intake = finished(run['id'], 'external_results_received')
+                    first.submit.assert_called_once_with()
+                    first.collect.assert_called_once_with('201')
+                    self.assertEqual(intake['remote_fastq']['stages_complete'], 5)
+                    package_id = intake['result_package']
+                    package = call(f'/api/result-packages/{package_id}/new-target')
+                    self.assertEqual(package['storage'], 'remote')
+
+                    task = call(f'/api/result-packages/{package_id}/new-target/rerun-proposal', {}, 201)
+                    proposal = finished(task['id'], 'awaiting_rerun')
+                    self.assertEqual(proposal['track_review']['answer']['decision']['qvalue'], .1)
+                    rerun.submit.assert_not_called()
+                    approve = f'/api/runs/{task["id"]}/decide-remote-rerun'
+                    call(approve, {'accept': True})
+                    done = finished(task['id'], 'external_results_received')
+                    call(approve, {'accept': True})
+                    self.assertEqual(done['remote_rerun']['job_id'], '202')
+                    self.assertEqual(done['remote_rerun']['stages_complete'], 4, done['message'])
+                    self.assertEqual(done['remote_rerun']['after'], after)
+                    self.assertEqual(reviewed.call_count, 2)
+                    rerun.submit.assert_called_once_with()
+            finally:
+                http.shutdown()
+                serving.join()
 
     def test_fastq_resume_collects_the_original_job(self):
         self.configure_fastq()

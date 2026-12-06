@@ -5,7 +5,7 @@ from collections import defaultdict, deque
 from decimal import Decimal, InvalidOperation
 
 from .result_packages import chrom_sizes, value
-from .supercomputer_files import RemoteFileUnavailable
+from .supercomputer_files import RemoteFile, RemoteFileUnavailable
 
 
 DELIVERABLES = {
@@ -187,6 +187,20 @@ class DownstreamResults:
         return result
 
     def inspect(self):
+        cached = self.package.remote_index.get('downstream', {}).get(self.sample_id)
+        if cached is not None:
+            results = []
+            for entry in cached:
+                kind = entry['kind']
+                if entry['status'] == 'ready':
+                    try:
+                        path, _ = self.artifact(kind)
+                        if isinstance(path, RemoteFile):
+                            path.read_range(0, 0)
+                    except (RemoteFileUnavailable, OSError, ValueError) as exc:
+                        entry = {'kind': kind, 'label': entry['label'], 'status': 'unavailable', 'message': str(exc)}
+                results.append(entry)
+            return results
         results, peaks = [], None
         for kind, label in DELIVERABLES.items():
             entry = {'kind': kind, 'label': label}

@@ -38,5 +38,6 @@ PACKAGE_REPORTS = {
     'downstream_command': ('supporting_file', 'provenance/scripts/downstream.sh', '找峰与信号参数记录'),
     'annotation_command': ('supporting_file', 'provenance/scripts/annotation.R', '峰注释参数记录'),
     'delivery_notes': ('supporting_file', 'README.md', '计算与交付说明'),
+    'comparison_report': ('comparison_html', 'comparison.html', '样本对比报告（Quarto）'),
     'source_manifest': ('', 'source-run_manifest.tsv', '超算原始交付清单'),
 }
