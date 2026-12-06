@@ -214,7 +214,9 @@ class DownstreamResults:
                         if not row['peak_id'] or not row['region']:
                             raise ValueError('峰编号或注释区域缺失')
                         if value(row, 'distance_to_tss'):
-                            int(row['distance_to_tss'])
+                            distance = Decimal(row['distance_to_tss'])
+                            if not distance.is_finite() or distance != distance.to_integral_value():
+                                raise ValueError('距 TSS 的碱基数应为整数')
                     elif kind == 'motif_enrichment':
                         for key in ('fdr', 'p_value'):
                             if value(row, key):

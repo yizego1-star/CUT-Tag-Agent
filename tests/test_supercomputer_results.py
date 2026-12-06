@@ -354,7 +354,9 @@ class SupercomputerResultsTest(unittest.TestCase):
         self.assertEqual(package_ids(self.root), [])
 
     def test_refresh_adds_downstream_files_to_the_same_snapshot(self):
-        annotation = b'peak_id\tregion\tnearest_gene\tdistance_to_tss\np1\tpromoter\tGENE1\t5\n'
+        annotation = (b'peak_id\tregion\tnearest_gene\tdistance_to_tss\n'
+                      b'p1\tpromoter\tGENE1\t5\n'
+                      b'p2\tdistal\tGENE2\t1e+05\n')
         self.source.files['peak_annotation.tsv'] = annotation
         self.source.files['run_manifest.tsv'] += f'peak_annotation\ttest-target\t\thg38_noalt\tpeak_annotation.tsv\t{len(annotation)}\n'.encode()
         self.source.update_checksums()
@@ -367,7 +369,7 @@ class SupercomputerResultsTest(unittest.TestCase):
         self.assertFalse((package.folder / 'peak_annotation.tsv').exists())
         downstream = {entry['kind']: entry for entry in DownstreamResults(package, 'test-target').inspect()}
         self.assertEqual(downstream['peak_annotation']['status'], 'ready')
-        self.assertEqual(downstream['peak_annotation']['count'], 1)
+        self.assertEqual(downstream['peak_annotation']['count'], 2)
         self.assertTrue(receive_results(self.root, self.source)['reused'])
 
     def test_refresh_discovers_root_and_direct_completed_packages(self):
