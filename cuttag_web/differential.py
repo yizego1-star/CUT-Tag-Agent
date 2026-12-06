@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 from tools.differential_design import digest, validate
+from . import public_study
 from .supercomputer_comparison import delivery
 from .supercomputer_files import RemoteDirectory, RemoteFile, read_config, configured_path
 from .supercomputer_rerun import RUN_ID, SlurmRerun, profile
@@ -50,7 +51,7 @@ def bundle(root):
     if hashlib.sha256(data).hexdigest() != GO_SHA:
         raise ValueError('GO BP 词库版本不符，请核对部署指南')
     files = {'__main__.py': (TOOLS / 'slurm_differential.py').read_bytes(), 'go.gmt': data}
-    for name in ('differential_design.py', 'slurm_peak_comparison_worker.py', 'differential.R'):
+    for name in ('differential_design.py', 'slurm_peak_comparison_worker.py', 'differential.R', 'public_inputs.py'):
         files[name] = (TOOLS / name).read_bytes()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w') as z:
@@ -112,7 +113,13 @@ def plan(root, payload, read_experiment):
     if not Path(rscript).is_absolute() or Path(rscript).name != 'Rscript':
         raise ValueError('请配置含 DESeq2 和 clusterProfiler 的超算 Rscript')
     synthetic = payload.get('mode') == 'synthetic'
-    if synthetic and payload == {'mode': 'synthetic'}:
+    extra = {}
+    if payload == {'mode': 'public'}:
+        dataset = public_study.study()
+        samples = public_study.design(dataset)
+        index = configured_path(read_config(root).get('first_pass', {}).get('index'))
+        extra = dict(public_study=dataset, public_input_id=public_study.input_id(dataset), bowtie_index=index)
+    elif synthetic and payload == {'mode': 'synthetic'}:
         samples = [
             dict(
                 side=k,
@@ -157,6 +164,7 @@ def plan(root, payload, read_experiment):
     groups = [samples[0]['group'], samples[-1]['group']]
     return dict(
         stage=STAGE,
+        **extra,
         samples=samples,
         groups=groups,
         synthetic=synthetic,
@@ -166,7 +174,7 @@ def plan(root, payload, read_experiment):
         target=samples[0]['target'],
         slurm=profile(root),
         folder='',
-        comparison_label=('合成流程验收' if synthetic else '已确认分组')
+        comparison_label=('合成流程验收' if synthetic else '公开数据验收' if extra else '已确认分组')
         + ' · '
         + groups[1]
         + ' 相对 '
@@ -226,12 +234,19 @@ class Job(SlurmRerun):
         data = bundle(self.root)
         if hashlib.sha256(data).hexdigest() != self.plan['worker_sha256']:
             raise ValueError('工具版本已更新，请重新确认设计')
+        dataset = self.plan.get('public_study')
+        if dataset:
+            if dataset != public_study.study() or self.plan['public_input_id'] != public_study.input_id(dataset):
+                raise ValueError('公开数据版本有变化，请重新提交')
+            public_study.prepare(self, dataset)
         return self.submit_worker(data)
 
     def progress_message(self, job_id):
         phase = self.in_job(
             'if [[ -f receipt.json ]]; then echo 4; elif [[ -f results/diff_peaks.tsv ]]; then echo 3; '
-            'elif [[ -f results/counts.tsv ]]; then echo 2; elif [[ -f results/design.tsv ]]; then echo 1; else echo 0; fi',
+            'elif [[ -f results/counts.tsv ]]; then echo 2; '
+            'elif [[ -d tmp/public ]] && ! compgen -G "tmp/GSM*" >/dev/null; then echo 5; '
+            'elif [[ -f results/design.tsv ]]; then echo 1; else echo 0; fi',
             job_id,
         )
         return [
@@ -240,6 +255,7 @@ class Job(SlurmRerun):
             'DESeq2 正在检验两组差异',
             '按方向计算 Motif 和 GO 富集',
             '正在发布超算归档',
+            '正在对四份公开 FASTQ 做质控、比对和片段过滤',
         ][int(phase)]
 
     def collect(self, job_id, source_packages):
@@ -248,6 +264,13 @@ class Job(SlurmRerun):
         samples = self.plan['samples']
         validate(samples)
         required = REQUIRED | ({'significant_peaks.tsv'} if summary.get('schema') == 2 else set())
+        if summary.get('public_study') != self.plan.get('public_study'):
+            raise ValueError('数据来源与作业设计不一致')
+        if self.plan.get('public_study'):
+            dataset = public_study.study()
+            required |= {'public_study.json'}
+            if self.plan['public_study'] != dataset or samples != public_study.design(dataset) or summary['synthetic']:
+                raise ValueError('公开数据验收样本与登记来源不一致')
         if (
             summary['job_id'] != job_id
             or summary['analysis'] != STAGE
@@ -285,6 +308,25 @@ class Job(SlurmRerun):
             int(line.split()[0]) - (i > 0) for i, line in enumerate(lines.splitlines()[: len(counts)])
         ] != counts:
             raise ValueError('差异结果与统一峰或设计行数不符')
+        if not summary['synthetic']:
+            checker = (TOOLS / 'replicate_support.py').read_bytes()
+            raw = self.in_job(
+                'OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 exec "../../$3/software/envs/analysis/bin/python" -IB - "$4"',
+                job_id,
+                Path(self.plan['slurm']['project']).name,
+                self.plan['slurm']['source'],
+                data=checker,
+                timeout=120,
+            )
+            support = json.loads(raw)
+            if (
+                support['counts_sha256'] != files['counts.tsv']['sha256']
+                or support['regions'] != counts[0]
+                or len(support['pairs']) != len(samples) * (len(samples) - 1) // 2
+            ):
+                raise ValueError('重复一致性与已核验计数不匹配')
+            support['checker_sha256'] = hashlib.sha256(checker).hexdigest()
+            summary['replicate_qc'] = support
         record = dict(
             summary=summary,
             source=remote.source_record(),
@@ -311,7 +353,7 @@ def sync(root, response):
         error='差异归档目录无法读取',
     )
     for name in names.decode().splitlines():
-        m = re.fullmatch(rf'differential_(synthetic|confirmed)_({RUN_ID})\.tar\.sha256', name)
+        m = re.fullmatch(rf'differential_(public|synthetic|confirmed)_({RUN_ID})\.tar\.sha256', name)
         if m:
             try:
                 task = RemoteDirectory(root, f'{cfg["directory"]}/{m[2]}')
@@ -327,6 +369,7 @@ def sync(root, response):
                     or approved.get('confirmed') is not True
                     or approved['run_id'] != m[2]
                     or approved['synthetic'] != (m[1] == 'synthetic')
+                    or bool(approved.get('public_study')) != (m[1] == 'public')
                 ):
                     raise ValueError('差异归档版本不符')
                 job = Job(root, {**approved, 'slurm': cfg, 'folder': '', 'publish_delivery': True})

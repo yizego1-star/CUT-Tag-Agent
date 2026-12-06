@@ -41,7 +41,7 @@ from .supercomputer_login import SupercomputerLogin
 from .supercomputer_results import SupercomputerResults, synchronize
 from .supercomputer_ssh import SSH_HOST, SupercomputerSSH, config_text, legacy_ssh_settings, parse_ssh_config, read_ssh_settings
 from . import supercomputer_comparison as remote_comparison
-from . import differential, sample_library
+from . import differential, public_study, sample_library
 from . import supercomputer_fastq as remote_fastq
 from . import supercomputer_rerun as cluster
 from .track_review import compare_evidence, make_qc_evidence, review_adaptive_pair, review_baseline, review_evidence
@@ -526,7 +526,7 @@ class Workbench:
         configured = bool(differential.config(self.root))
         samples = differential.inventory(self.root,self.comparison_experiment) if configured else {}
         return {'configured': configured, 'samples': [differential.sample_view(s) for s in samples.values()],
-                'results': differential.results(self.root)}
+                'results': differential.results(self.root), 'public_study': public_study.study()}
 
     def history_comparison_options(self):
         options = []
@@ -645,6 +645,8 @@ class Workbench:
             while True:
                 try:
                     if not job_id:
+                        if multi and initial['plan'].get('public_study'):
+                            progress('preparing', 'Agent 正在超算准备公开原始数据，核验 ENA 文件大小与 MD5。')
                         job_id = job.submit()
                         progress('submitted', f'Agent 已提交 Slurm 作业 {job_id}。', job_id=job_id)
                     state = job.status(job_id)

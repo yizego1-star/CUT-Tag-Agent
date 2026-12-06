@@ -172,6 +172,34 @@ class DifferentialTests(unittest.TestCase):
         with patch.object(differential, 'GO_SHA', 'different'), self.assertRaisesRegex(ValueError, '词库'):
             self.plan({'mode': 'synthetic'})
 
+    def test_public_study_uses_only_pinned_public_design_and_its_own_archive(self):
+        from tools.slurm_publish_delivery import inventory
+
+        config = self.root / CONFIG
+        settings = json.loads(config.read_text())
+        settings['first_pass'] = {'index': '/reference/hg38_noalt'}
+        config.write_text(json.dumps(settings))
+        plan = self.plan({'mode': 'public'})
+        self.assertFalse(plan['synthetic'])
+        self.assertEqual(plan['formula'], '~ side')
+        self.assertEqual(plan['groups'], ['LNCaP', 'PC3'])
+        self.assertEqual([x['side'] for x in plan['samples']], ['A', 'A', 'B', 'B'])
+        ids = [s['sample_id'] for s in plan['samples']]
+        self.assertEqual(ids, ['GSM6043432', 'GSM6043433', 'GSM6043437', 'GSM6043438'])
+        self.assertNotIn('public_study', self.plan(self.request))
+        with self.assertRaises(ValueError):
+            self.plan({'mode': 'public', 'samples': self.request['samples']})
+        with self.assertRaises(ValueError):
+            self.plan({'mode': 'public', 'url': 'https://example.org'})
+        folder = self.root / 'results'
+        folder.mkdir()
+        (folder / 'design.tsv').write_text('design')
+        receipt = dict(
+            summary={**plan, 'sample_ids': ids, 'analysis': 'differential'},
+            files={'design.tsv': {'sha256': hashlib.sha256(b'design').hexdigest()}},
+        )
+        self.assertIn('differential_public', inventory(self.root, receipt))
+
     def test_tampered_receipt_cannot_be_registered(self):
         plan = {**self.plan(self.request), 'run_id': 'run-123456789012'}
         job = differential.Job(self.root, plan)

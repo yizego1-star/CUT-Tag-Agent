@@ -1,0 +1,93 @@
+{
+  "series": "GSE200768",
+  "project": "PRJNA826521",
+  "geo": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE200768",
+  "ena": "https://www.ebi.ac.uk/ena/browser/view/PRJNA826521",
+  "target": "H3K27ac",
+  "antibody": "Abcam ab4729",
+  "protocol": "CUT&Tag GSE200768",
+  "replicates": "GEO Overall design specifies biological replicates for both cell lines and this mark. Separate Rep1 and Rep2 GSM records per cell line.",
+  "batch_note": "GEO 未提供逐样本实验批次，模型仅估计细胞系差异。",
+  "samples": [
+    {
+      "sample_id": "GSM6043432",
+      "title": "LNCaP, H3K27ac Rep1",
+      "run": "SRR18746615",
+      "group": "LNCaP",
+      "side": "A",
+      "pairs": 2597575,
+      "files": [
+        {
+          "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR187/015/SRR18746615/SRR18746615_1.fastq.gz",
+          "bytes": 135493871,
+          "md5": "c4715cde7aacfc8a0dfc1e6719c496ef"
+        },
+        {
+          "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR187/015/SRR18746615/SRR18746615_2.fastq.gz",
+          "bytes": 135108063,
+          "md5": "026d2e6e382cc070f865544e2cd7f1fe"
+        }
+      ]
+    },
+    {
+      "sample_id": "GSM6043433",
+      "title": "LNCaP, H3K27ac Rep2",
+      "run": "SRR18746598",
+      "group": "LNCaP",
+      "side": "A",
+      "pairs": 2349686,
+      "files": [
+        {
+          "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR187/098/SRR18746598/SRR18746598_1.fastq.gz",
+          "bytes": 122716432,
+          "md5": "891215ac52e7acf62323704666ff0891"
+        },
+        {
+          "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR187/098/SRR18746598/SRR18746598_2.fastq.gz",
+          "bytes": 122038460,
+          "md5": "d4699b2203ad68be2fe1c006c52fec66"
+        }
+      ]
+    },
+    {
+      "sample_id": "GSM6043437",
+      "title": "PC3, H3K27ac Rep1",
+      "run": "SRR18746594",
+      "group": "PC3",
+      "side": "B",
+      "pairs": 1964012,
+      "files": [
+        {
+          "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR187/094/SRR18746594/SRR18746594_1.fastq.gz",
+          "bytes": 101738941,
+          "md5": "3a8da856b0736dde9201c7f9b0d2ff79"
+        },
+        {
+          "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR187/094/SRR18746594/SRR18746594_2.fastq.gz",
+          "bytes": 101570559,
+          "md5": "4eb42425382830371eff507f98b9da32"
+        }
+      ]
+    },
+    {
+      "sample_id": "GSM6043438",
+      "title": "PC3, H3K27ac Rep2",
+      "run": "SRR18746593",
+      "group": "PC3",
+      "side": "B",
+      "pairs": 3373373,
+      "files": [
+        {
+          "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR187/093/SRR18746593/SRR18746593_1.fastq.gz",
+          "bytes": 175911173,
+          "md5": "07492106844b05dbbbf99becb04e4819"
+        },
+        {
+          "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR187/093/SRR18746593/SRR18746593_2.fastq.gz",
+          "bytes": 175650328,
+          "md5": "aab50f72f71c8249a5fa0d9c04ee5aca"
+        }
+      ]
+    }
+  ]
+}

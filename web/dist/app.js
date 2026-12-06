@@ -69,7 +69,7 @@ function showView(route) {
   const rerunResult = /^rerun-results\/(?:(run-[0-9a-f]{12})|([A-Za-z0-9][A-Za-z0-9_.-]*)\/([A-Za-z0-9][A-Za-z0-9_.-]*))$/.exec(route);
   const workspace = /^workspace(?:\/([A-Za-z0-9_.-]+)(?:\/([A-Za-z0-9_.-]+))?)?$/.exec(route);
   const library = /^samples(?:\/([A-Za-z0-9_.-]+)(?:\/([A-Za-z0-9_.-]+))?)?$/.exec(route);
-  const validation = /^validation(?:\/(run-[0-9a-f]{12}))?$/.exec(route);
+  const validation = /^(validation|public-study)(?:\/(run-[0-9a-f]{12}))?$/.exec(route);
   const comparisons = route === "comparisons";
   const previousRunId = state.historyRunId;
   let view = difference ? "differential" : runId ? "history" : resultPackage ? "result-packages" : rerunResult ? "rerun-results" :
@@ -125,7 +125,7 @@ function showView(route) {
     else tab.removeAttribute("aria-current");
   }
   if (comparisons) renderComparisons();
-  if (validation) loadDifferential(validation[1],true);
+  if (validation) loadDifferential(validation[2],validation[1]);
   if (library) {
     if (library[1]) {
       const sampleId = library[2] || library[1], packageId = library[2] ? library[1] : null;
@@ -2424,7 +2424,7 @@ function renderRun() {
       ${renderPhaseProgress(plan.stage === "differential" ? "Agent 超算差异分析" : "Agent 超算共同峰进度", done, 3, run.message,
         activeRun(run) ? "phase-current" : run.status === "failed" ? "phase-failed" : "")}
       ${summary ? `<p>${count(summary.consensus_peaks)} 个统一峰区间 · ${escape(plan.comparison_label)}</p>` : ""}
-      ${summary && plan.stage === "differential" ? `<a class="button primary" href="#differential/${escape(run.id)}">查看差异峰与富集</a>` : ""}
+      ${summary && plan.stage === "differential" ? `<a class="button primary" href="#${differenceArea(summary)}/${escape(run.id)}">查看差异峰与富集</a>` : ""}
       ${run.result_package ? `<a class="button primary" href="#${resultPackageRoute(run.result_package, run.sample_id)}">${plan.stage === "historical_comparison" ? "查看探索性比较" : "打开共同峰结果包"}</a>` : ""}
       ${reviewEvents(run, open ? ["review-events"] : [])}`;
     return;
@@ -2502,6 +2502,12 @@ function renderSettings() {
 
 async function refreshRuns() {
   const data = await api("/api/runs");
+  const watched = $("#public-run-status");
+  if (location.hash==="#public-study" && watched) {
+    const current = data.runs.find(r => r.id === watched.dataset.id);
+    if (activeRun(current)) watched.textContent=current.message;
+    else loadDifferential(undefined,"public-study");
+  }
   state.runs = data.runs;
   state.archivedRunIds = new Set(data.archived_run_ids);
   state.pollError = "";
@@ -3227,9 +3233,39 @@ window.addEventListener("hashchange", () => {
 document.querySelectorAll("[data-icon]").forEach((node) => { node.innerHTML = icon(node.dataset.icon); });
 load();
 
+function differenceArea(summary) {
+  if (summary.public_study) return "public-study";
+  return summary.synthetic ? "validation" : "differential";
+}
+
+const differenceLabels = {"public-study":"公开验收", validation:"模拟验收", differential:"分组与记录"};
+
+function publicSources(study, summary) {
+  const accession = id => `<a href="https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=${encodeURIComponent(id)}" target="_blank" rel="noopener">${escape(id)}</a>`;
+  return `<p>${accession(study.series)} · ${escape(study.antibody)} · 作者登记每组两个生物学重复。${escape(study.batch_note)}</p>
+    <details class="library-versions"><summary>核对样本与原始数据</summary>
+    <ul>${study.samples.map(s=>`<li>${escape(s.side)} 组 · ${escape(s.title)} · ${accession(s.sample_id)} · <a href="https://www.ebi.ac.uk/ena/browser/view/${encodeURIComponent(s.run)}" target="_blank" rel="noopener">${escape(s.run)}</a> · ${count(s.pairs)} 个读对</li>`).join("")}</ul>
+    <p>使用全部双端读对，核验 ENA 文件校验值与数量。各样本按统一口径独立找峰，合并区间后计数。</p>
+    ${summary ? `<div class="table-wrap"><table aria-label="四个公开重复的片段数"><thead><tr><th>样本</th><th>有效片段</th><th>计入统一峰</th></tr></thead><tbody>
+    ${study.samples.map((s,i)=>`<tr><th scope="row">${escape(s.sample_id)}</th><td>${count(summary.effective_fragments[i])}</td><td>${count(summary.counted_fragments[i])}</td></tr>`).join("")}</tbody></table></div>` : ""}</details>`;
+}
+
 function differenceTitle(summary) {
   return summary.synthetic ? "合成数据 · 流程验收" :
     `${summary.target} · ${summary.groups[1]} 相对 ${summary.groups[0]}`;
+}
+
+function replicateSupport(s) {
+  const qc=s.replicate_qc;
+  if (!qc) return "";
+  const within=qc.pairs.filter(p=>p.groups[0]===p.groups[1]);
+  const between=qc.pairs.filter(p=>p.groups[0]!==p.groups[1]).map(p=>p.spearman).filter(Number.isFinite);
+  const rho=x=>x==null?"无法估计":x.toFixed(3);
+  return `<section class="library-section"><h3>同组重复一致性</h3>
+    <div class="table-wrap"><table aria-label="独立重复一致性"><thead><tr><th>组别与重复</th><th>相关性</th><th>共同支持</th></tr></thead>
+    <tbody>${within.map(p=>`<tr><th scope="row">${escape(p.groups[0])}<small class="table-secondary">${escape(p.samples.join(" · "))}</small></th><td>${rho(p.spearman)}</td><td>${p.either ? count(p.both)+" / "+count(p.either):"待补单样本峰"}</td></tr>`).join("")}</tbody></table></div>
+    <p class="field-help">相关性按全部统一峰内的片段计数计算（Spearman）。${between.length ? `组间样本相关性为 ${rho(Math.min(...between))} 至 ${rho(Math.max(...between))}。` : ""}共同支持区间的分母是两份中至少一份找到峰的区间数，分子是两份都找到峰的区间数。</p>
+    </section>`;
 }
 
 function differentialResult(record) {
@@ -3251,11 +3287,13 @@ function differentialResult(record) {
     }).join("");
     return `<section class="difference-card"><h3>${escape(name)} 信号较高</h3><p><strong>${count(s.sides[side])}</strong> 个显著峰</p>${table}${analyses}</section>`;
   }).join("");
-  return `<a class="text-button" href="#${s.synthetic?"validation":"differential"}">← ${s.synthetic?"返回模拟验收":"返回分组与记录"}</a>
+  return `<a class="text-button" href="#${differenceArea(s)}">← 返回${differenceLabels[differenceArea(s)]}</a>
     <h2>${escape(differenceTitle(s))}</h2>
-    <p class="difference-note">${s.synthetic ? "这份记录使用 4 个模拟样本，供检查流程。正式样本等确认分组后提交。" : "设计已确认，结果待生信同学判读。"} Slurm ${escape(s.job_id)}。</p>
-    <p>${record.samples.length} 份样本，共 ${count(s.consensus_peaks)} 个统一峰区间，${count(s.sides.untested)} 个无可用 FDR。log₂FC 按 ${escape(s.groups[1])} 相对 ${escape(s.groups[0])} 计算。每侧列出 FDR 最低的峰。</p>
+    ${s.public_study ? publicSources(s.public_study,s) : ""}
+    <p class="difference-note">${s.public_study ? "公开真实数据 · 两种细胞系的 H3K27ac 相对信号。院内分组与重复待核对。" : s.synthetic ? "这份记录使用 4 个模拟样本，供检查流程。正式样本等确认分组后提交。" : "设计已确认，结果待生信同学判读。"} Slurm ${escape(s.job_id)}。</p>
+    <p>${record.samples.length} 份样本，共 ${count(s.consensus_peaks)} 个统一峰区间。其中 ${count(s.consensus_peaks - s.sides.untested)} 个可按 FDR 判定，<strong>${count(s.sides.A + s.sides.B)} 个达到显著差异</strong>（FDR &lt; 0.05）。其余 ${count(s.sides.untested)} 个无可用 FDR。log₂FC 按 ${escape(s.groups[1])} 相对 ${escape(s.groups[0])} 计算。</p>
     ${s.synthetic ? `<p>预设两侧各 60 个变化区域，分别找回 ${s.recovered.A} 和 ${s.recovered.B} 个。</p>` : ""}
+    ${replicateSupport(s)}
     <div class="difference-cards">${cards}</div>
     <div class="library-files">${link("design.tsv","分组与独立编号")}${link("counts.tsv","原始计数矩阵")}${link("diff_peaks.tsv","差异峰全表")}${s.schema === 2 ? link("significant_peaks.tsv","显著差异峰") : ""}${link("peak_genes.tsv","峰位置与邻近基因")}</div>
     <details class="log-preview"><summary>分析口径和全部文件</summary>
@@ -3268,8 +3306,8 @@ function differentialForm(data) {
   const targets = [...new Set(data.samples.map(s => s.target))].sort();
   const choices = targets.map(t => `<option value="${escape(t)}" ${t==="H3K4me1" ? "selected" : ""}>${escape(t)}</option>`).join("");
   const recordLink = rec => `<li><a href="#differential/${rec.run_id}">${escape(differenceTitle(rec.summary))} · Slurm ${escape(rec.summary.job_id)}</a></li>`;
-  const records = data.results.filter(r => !r.summary.synthetic).map(recordLink).join("");
-  const runs = state.runs.filter(r => r.remote_comparison?.plan.stage === "differential" && !r.remote_comparison.plan.synthetic && activeRun(r));
+  const records = data.results.filter(r => differenceArea(r.summary)==="differential").map(recordLink).join("");
+  const runs = state.runs.filter(r => r.remote_comparison?.plan.stage === "differential" && differenceArea(r.remote_comparison.plan)==="differential" && activeRun(r));
   return `${records || runs.length ? `<section class="library-section"><h2>分析记录</h2>
     <ul>${runs.map(r=>`<li><a href="#history/${r.id}">${escape(r.name)} · 查看进度</a></li>`).join("")}${records}</ul></section>` : ""}
     <section class="library-section"><h2>确认两组样本</h2>
@@ -3281,7 +3319,23 @@ function differentialForm(data) {
       <p id="difference-tally" role="status"></p>
       <button class="button primary" type="submit" disabled>确认并提交超算</button>
     </form>` : '<p>先同步样本交付包或在团队配置中登记历史 BAM。</p>'}</section>
-    <a href="#validation">查看模拟验收</a><p class="difference-error inline-error" role="alert"></p>`;
+    <div class="library-files"><a href="#public-study">查看公开验收</a><a href="#validation">查看模拟验收</a></div><p class="difference-error inline-error" role="alert"></p>`;
+}
+
+function publicForm(data) {
+  const records=data.results.filter(r=>r.summary.public_study);
+  const current=state.runs.find(r=>r.remote_comparison?.plan.public_study && activeRun(r));
+  const result=r=>`<p><a href="#public-study/${escape(r.run_id)}">查看差异峰与富集 · Slurm ${escape(r.summary.job_id)}</a></p>`;
+  const dataset=data.public_study || records[0]?.summary.public_study;
+  if (!dataset) return '<p>请重启工作台加载公开数据来源。</p>';
+  const groups=[...new Set(dataset.samples.map(x=>x.group))];
+  return `<section class="library-section"><h2>公开验收 · ${escape(dataset.target)}</h2><h3>${escape(groups[1])} 相对 ${escape(groups[0])}</h3>
+    ${publicSources(dataset)}
+    ${records.length ? result(records[0])+historical(records,result) : ""}
+    ${current ? `<p role="status" id="public-run-status" data-id="${escape(current.id)}">${escape(current.message)}</p><a href="#history/${escape(current.id)}">查看作业进度</a>` :
+      data.configured && !records.length ? '<button class="button primary" id="difference-public">让 Agent 在超算验收</button>' : ""}
+    ${data.configured ? "" : '<p>请按指南配置超算和 GO 词库，再连接并刷新同步。</p>'}
+    </section><p role="alert" class="difference-error inline-error"></p>`;
 }
 
 function validationForm(data) {
@@ -3333,8 +3387,10 @@ function bindDifferential(catalog,node) {
       message.textContent=error.message;
       message.scrollIntoView({block:"nearest"});
       if (form) update();
-    } finally { if(button.id==="difference-demo") button.disabled=false; }
+    } finally { if(!form) button.disabled=false; }
   };
+  const publicButton=node.querySelector("#difference-public");
+  if(publicButton) publicButton.onclick=e=>submit({mode:"public"},e.currentTarget);
   if(node.querySelector("#difference-demo")) node.querySelector("#difference-demo").onclick=e=>submit({mode:"synthetic"},e.currentTarget);
   if(!form) return;
   draw();
@@ -3352,8 +3408,8 @@ function bindDifferential(catalog,node) {
   };
 }
 
-async function loadDifferential(runId,validation=false) {
-  const node=$(validation?"#validation-panel":"#difference-content");
+async function loadDifferential(runId,area="differential") {
+  const node=$(area==="differential"?"#difference-content":"#validation-panel");
   const request=Symbol();
   state.differentialLoad=request;
   node.textContent="正在读取分组与结果…";
@@ -3363,10 +3419,10 @@ async function loadDifferential(runId,validation=false) {
     if(runId){
       const record=data.results.find(r=>r.run_id===runId);
       if(!record) throw new Error("当前连接下尚未登记此结果，请刷新同步。");
-      if (Boolean(record.summary.synthetic)!==validation) return location.replace("#"+(record.summary.synthetic?"validation":"differential")+"/"+runId);
+      if (differenceArea(record.summary)!==area) return location.replace("#"+differenceArea(record.summary)+"/"+runId);
       node.innerHTML=differentialResult(record);
-    } else if(data.configured) {
-      node.innerHTML=validation ? validationForm(data) : differentialForm(data);
+    } else if(data.configured || area==="public-study") {
+      node.innerHTML=area==="public-study" ? publicForm(data) : area==="validation" ? validationForm(data) : differentialForm(data);
       bindDifferential(data.samples,node);
     } else node.textContent="请按部署指南登记超算 R 环境和 GO 词库。";
   } catch(error){ if(request===state.differentialLoad) node.textContent=error.message; }

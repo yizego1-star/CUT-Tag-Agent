@@ -286,6 +286,11 @@ def main(source, environment):
         'confirmed',
     ]
     write('design.tsv', fields, ([s[k] for k in fields] for s in samples))
+    public = plan.get('public_study')
+    if public:
+        from public_inputs import align_public
+        (OUT / 'public_study.json').write_text(json.dumps(public, ensure_ascii=False, indent=2))
+        align_public(plan, samples, TMP)
     points = tss_file(source)
     ref = source.parent / 'reference/hg38.fa'
     sizes = source_file(source, 'reference/chrom.sizes')
@@ -393,6 +398,8 @@ def main(source, environment):
     )
     if synthetic:
         summary['recovered'] = truth
+    if public:
+        summary['public_study'] = public
     refs = {
         name: sha256(source / 'reference' / name) for name in ['genes.bed', 'gene_symbols.tsv', 'chrom.sizes']
     }
@@ -412,6 +419,8 @@ def main(source, environment):
         )
     )
     label = '合成流程验收' if synthetic else '已确认设计的差异分析，待生信判读'
+    if public:
+        label = '公开数据验收 · ' + public['series'] + ' · ' + public['batch_note']
     (OUT / 'README.md').write_text(
         f'# {label}\n\n{formula}，B 相对 A，双端片段计数。DESeq2 BH FDR < 0.05，NA 单列。\n'
         'HOMER 对两侧显著峰分别检验已知 motif，使用峰中心 200 bp，背景为通过检验且 FDR ≥ 0.05 的区域。含模糊碱基或越界的窗口跳过。\n'

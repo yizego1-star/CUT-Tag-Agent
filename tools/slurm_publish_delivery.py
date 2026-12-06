@@ -39,6 +39,8 @@ def inventory(job, receipt):
         name = 'comparison_' + '_'.join(receipt['summary']['sample_ids'])
         if receipt['summary'].get('analysis') == 'differential':
             mode = 'synthetic' if receipt['summary']['synthetic'] else 'confirmed'
+            if receipt['summary'].get('public_study'):
+                mode = 'public'
             name = f'differential_{mode}'
         expected = {key: info['sha256'] for key, info in receipt['files'].items()}
     elif 'metadata_sha256' in receipt:
