@@ -94,6 +94,11 @@ def inventory(root, read_experiment):
         for k in (*FIELDS, 'target'):
             if context.get(k):
                 record[k] = context[k]
+    for sid in catalog.keys() - standard:
+        context = read_experiment(None, sid)
+        for k in (*FIELDS, 'target'):
+            if context.get(k):
+                catalog[sid][k] = context[k]
     return catalog
 
 

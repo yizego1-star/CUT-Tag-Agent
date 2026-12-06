@@ -581,3 +581,15 @@ html:has(.result-viewer[open]) { overflow: hidden; }
 @media(max-width: 700px) {
   .difference-cards, .design-fields { grid-template-columns: minmax(0,1fr); }
 }
+
+.library-views { display: flex; flex-wrap: wrap; gap: 6px 22px; border-bottom: 1px solid var(--line); margin-bottom: 18px; }
+.library-views a { color: var(--ink); border-bottom: 3px solid transparent; text-decoration: none; font-weight: 600; padding: 10px 2px; }
+.library-views a:hover, .library-views a[aria-current] { color: #145d80; border-bottom-color: #176489; }
+.library-tally { color: var(--muted); margin-bottom: 18px; }
+.library-note { background: #f7f6ef; border-left: 3px solid #99834e; padding: 10px 14px; line-height: 1.65; margin: 12px 0; }
+.library-note strong { margin-right: 6px; }
+.library-versions { margin: 12px 0; font-size: .93rem; }
+.library-versions summary { cursor: pointer; color: #305d75; }
+#comparison-panel, #validation-panel { overflow-wrap: anywhere; }
+#comparison-panel .library-section-heading p { margin: 6px 0; }
+.library-sample .sample-verification { margin-bottom: 20px; }

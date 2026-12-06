@@ -70,6 +70,10 @@
       </section>
       <section class="view" id="view-samples" aria-labelledby="samples-heading" hidden>
         <div class="page-heading"><h1 id="samples-heading">样本库</h1><button class="button secondary" type="button" data-go="result-packages">导入计算结果</button></div>
+        <nav class="library-views" aria-label="样本库分类"><a href="#samples">真实样本</a><a href="#comparisons">双样本比较</a><a href="#validation">模拟验收</a></nav>
+        <p id="library-error" class="inline-error" role="alert" hidden></p>
+        <section id="comparison-panel" hidden><div id="comparison-list"></div><section class="library-section" id="history-contrasts" hidden aria-label="可提交的比较"></section></section>
+        <section id="validation-panel" hidden></section>
         <div id="samples-content"><p class="muted">正在读取样本…</p></div>
       </section>
       <section class="view" id="view-differential" aria-labelledby="difference-heading" hidden>
@@ -118,8 +122,7 @@
           <p id="supercomputer-sync-status" class="field-help" role="status"></p>
           <a class="settings-import-link" id="settings-import-packages" href="#result-packages" hidden>导入计算结果</a>
         </section>
-        <section class="library-section"><a class="button secondary" href="#differential">多样本差异分析</a></section>
-        <section class="library-section" id="history-contrasts" hidden aria-label="探索性比较"></section>
+        <nav class="library-views" aria-label="浏览结果"><a href="#samples">真实样本</a><a href="#comparisons">双样本比较</a><a href="#validation">模拟验收</a><a href="#differential">多样本差异分析</a></nav>
         <section class="library-section" id="remote-packages-section" aria-label="已登记的结果包">
           <div class="library-section-heading">
             <h2>已登记的结果包</h2>
@@ -221,6 +224,19 @@
     <form id="sample-context-form">
       <div class="sample-context-body">
         <fieldset id="sample-context-fields" disabled>
+          <p id="context-suggestion" class="library-note" hidden></p>
+          <section aria-labelledby="sample-context-values-title">
+            <h3 id="sample-context-values-title">补充或纠正记录</h3>
+            <div class="sample-context-fields">
+              <label>实验分组<input name="group" maxlength="120"><small data-context-source="group" hidden></small></label>
+              <label>独立来源编号<input name="biological_replicate" placeholder="按独立培养或取样记录填写" maxlength="120"><small data-context-source="biological_replicate" hidden></small></label>
+              <label>细胞或组织来源<input name="cell_type" maxlength="120"><small data-context-source="cell_type" hidden></small></label>
+              <label>靶点或组蛋白修饰<input name="target" maxlength="120"><small data-context-source="target" hidden></small></label>
+              <label>抗体与货号<input name="antibody" maxlength="160"><small data-context-source="antibody" hidden></small></label>
+              <label>处理条件<input name="condition" maxlength="160"><small data-context-source="condition" hidden></small></label>
+              <label class="sample-context-notes">实验备注<textarea name="notes" rows="3" maxlength="1600"></textarea></label>
+            </div>
+          </section>
           <section class="sample-context-checks" aria-labelledby="sample-context-checks-title">
             <h3 id="sample-context-checks-title">勾选已核对的事项</h3>
             <div class="sample-context-checklist">
@@ -231,18 +247,6 @@
               <label><input type="checkbox" name="confirmed" value="spikein_quantitation">Spike-in 定量口径</label>
             </div>
             <p class="field-help">模型结合这些核对状态和已有统计给出建议。</p>
-          </section>
-          <section aria-labelledby="sample-context-values-title">
-            <h3 id="sample-context-values-title">补充或纠正记录</h3>
-            <div class="sample-context-fields">
-              <label>细胞或组织来源<input name="cell_type" maxlength="120"><small data-context-source="cell_type" hidden></small></label>
-              <label>靶点或组蛋白修饰<input name="target" maxlength="120"><small data-context-source="target" hidden></small></label>
-              <label>抗体与货号<input name="antibody" maxlength="160"><small data-context-source="antibody" hidden></small></label>
-              <label>处理条件<input name="condition" maxlength="160"><small data-context-source="condition" hidden></small></label>
-              <label>实验分组<input name="group" maxlength="120"><small data-context-source="group" hidden></small></label>
-              <label>原始样本 / 独立重复编号<input name="biological_replicate" maxlength="120"><small data-context-source="biological_replicate" hidden></small></label>
-              <label class="sample-context-notes">实验备注<textarea name="notes" rows="3" maxlength="1600"></textarea></label>
-            </div>
           </section>
           <section class="sample-context-evidence" aria-labelledby="sample-context-evidence-title">
             <h3 id="sample-context-evidence-title">实验图像</h3>

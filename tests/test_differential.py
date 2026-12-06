@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cuttag_web import differential
+from cuttag_web import differential, sample_library
 from cuttag_web.server import Workbench
 from cuttag_web.supercomputer_files import CONFIG
 from tools.differential_design import digest
@@ -68,6 +68,38 @@ class DifferentialTests(unittest.TestCase):
 
     def plan(self, request):
         return differential.plan(self.root, request, self.app.comparison_experiment)
+
+    def test_library_verification_updates_history_design_and_invalidates_stale_form(self):
+        sample = self.request['samples'][0]
+        sid = sample['sample_id']
+        row = dict(alias='lab-1', batch=sample['batch'], cell_type='source')
+        sheet = {
+            'id': 'study',
+            'samples': {sid: row},
+            'suggestions': [{'sample_ids': [sid], 'note': 'provisional'}],
+        }
+        (self.root / '.local/experiment_catalog.json').write_text(json.dumps(sheet))
+        before = self.app.sample_context(sid)
+        self.assertEqual(before['confirmed'], [])
+        change = dict(
+            values={'group': 'verified'},
+            confirmed=['biological_replicates'],
+            revision=before['revision'],
+            keep_images=[],
+            new_images=[],
+        )
+        with self.assertRaisesRegex(ValueError, '独立来源编号'):
+            self.app.sample_context(sid, changes=change)
+        change['values']['biological_replicate'] = 'bio-1'
+        self.app.sample_context(sid, changes=change)
+        app = Workbench(self.root)
+        rows = app.differential_options()['samples']
+        verified = next(row for row in rows if row['sample_id'] == sid)
+        self.assertEqual(verified['biological_replicate'], 'bio-1')
+        self.assertEqual(verified['group'], 'verified')
+        with self.assertRaisesRegex(ValueError, '已变化'):
+            self.plan(self.request)
+        self.assertEqual([r['sample_id'] for r in sample_library.confirmations(app)], [sid])
 
     def test_confirmed_multisample_request_is_stable_and_resumes(self):
         with (

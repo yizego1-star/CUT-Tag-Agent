@@ -1,6 +1,7 @@
 """Prepare and run a common-peak comparison from verified supercomputer deliveries."""
 
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -77,43 +78,92 @@ def history_plans(root):
 def sync_published(root, result):
     """Import published comparisons for the registered sample pairs on a fresh client."""
     plans = history_plans(root)
-    if not plans:
+    try:
+        shared = read_config(root).get('publish_delivery') is True
+    except FileNotFoundError:
+        shared = False
+    if not plans and not shared:
         return
     settings = profile(root)
     project = RemoteDirectory(root, settings['project'])
     files = project.read_only(
-        'if test -d delivery; then find delivery -maxdepth 1 -type f -name "comparison_*.tar.sha256" -printf "%f\\n"; fi',
+        'if test -d delivery; then find delivery -maxdepth 1 -type f -name "*.tar.sha256" -printf "%f\\n"; fi',
         timeout=20,
         error='无法读取并列交付目录',
     )
+    originals = {}
+    for row in result['packages']:
+        package = ResultPackage(root, row['package_id'])
+        originals[package.supercomputer['digest']] = package
+    expected = {'comparison_' + '_'.join(s['sample_id'] for s in p['samples']): p for p in plans.values()}
     for filename in files.decode().splitlines():
-        for plan in plans.values():
-            ids = '_'.join(s['sample_id'] for s in plan['samples'])
-            found = re.fullmatch(rf'comparison_{re.escape(ids)}_({RUN_ID})\.tar\.sha256', filename)
-            if not found:
-                continue
-            run_id = found[1]
-            try:
-                task = RemoteDirectory(root, f'{settings["directory"]}/{run_id}')
-                job_id = (
-                    task.read_only('test ! -L job.id; head -c 32 job.id', timeout=12, error='无法读取作业编号')
-                    .decode()
-                    .strip()
-                )
-                runner = ComparisonJob(root, {**plan, 'run_id': run_id, 'publish_delivery': True})
+        found = re.fullmatch(rf'((?:comparison|rerun)_.+)_({RUN_ID})\.tar\.sha256', filename)
+        if not found or (not shared and found[1] not in expected):
+            continue
+        prefix, run_id = found.groups()
+        try:
+            task = RemoteDirectory(root, f'{settings["directory"]}/{run_id}')
+            job_id = (
+                task.read_only('test ! -L job.id; head -c 32 job.id', timeout=12, error='无法读取作业编号')
+                .decode()
+                .strip()
+            )
+            if prefix in expected:
+                runner = ComparisonJob(root, {**expected[prefix], 'run_id': run_id, 'publish_delivery': True})
                 row = runner.collect(job_id, [])
-                folder = ResultPackage(root, row['package_id']).folder
-                result['packages'].append(
-                    {
-                        'sample_id': row['sample_ids'][0],
-                        'package_id': row['package_id'],
-                        'bytes': sum(p.stat().st_size for p in folder.iterdir() if p.is_file()),
-                        'reused': row.get('reused', False),
-                    }
+            else:
+                plan = json.loads(
+                    task.read_only(
+                        'test ! -L plan.json; head -c 65536 plan.json',
+                        timeout=15,
+                        error='无法读取已交付的任务设计',
+                    )
                 )
-            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
-                result['errors'].append({'folder': run_id, 'message': str(exc)})
-            break
+                if plan['run_id'] != run_id:
+                    raise ValueError('归档任务与设计编号不符')
+                plan['slurm'] = settings
+                if prefix.startswith('rerun_'):
+                    package = originals[plan['source_digest']]
+                    summary = package.inspect(plan['target'])['summary']
+                    before = {k: summary['comparison'][k] for k in ('peak_count', 'target', 'igg')}
+                    before['qvalue'] = summary['settings']['qvalue']
+                    if (
+                        prefix != f'rerun_{plan["target"]}_q{plan["qvalue"]}'
+                        or before != plan['before']
+                        or package.pair(plan['target'])['target']['control_id'] != plan['control']
+                    ):
+                        raise ValueError('重跑设计与原交付不匹配')
+                    runner = SlurmRerun(root, plan)
+                    runner.collect(job_id, package)
+                    result.setdefault('reruns', []).append(run_id)
+                    continue
+                if plan.get('stage') == 'historical_comparison':
+                    continue
+                ids = [sample['sample_id'] for sample in plan['samples']]
+                if prefix != 'comparison_' + '_'.join(ids) or len(ids) != 2:
+                    raise ValueError('样本名与比较归档不一致')
+                sources = [originals[x['digest']].id for x in plan['samples']]
+                runner = ComparisonJob(root, plan)
+                record = dict(job_id=job_id, plan=plan, source_packages=sources)
+                report = runner.in_job(
+                    'f=results/comparison.html; if [[ ! -L results && ! -L "$f" && -f "$f" ]]; then stat -c %s "$f"; sha256sum "$f"; fi',
+                    job_id,
+                )
+                if report:
+                    size, checksum, _ = report.decode().split()
+                    record['report'] = dict(bytes=int(size), sha256=checksum)
+                row = register(root, record, runner=runner)
+            folder = ResultPackage(root, row['package_id']).folder
+            result['packages'].append(
+                dict(
+                    sample_id=row['sample_ids'][0],
+                    package_id=row['package_id'],
+                    bytes=sum(p.stat().st_size for p in folder.iterdir() if p.is_file()),
+                    reused=row.get('reused', False),
+                )
+            )
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            result['errors'].append({'folder': run_id, 'message': str(exc)})
 
 
 def delivery(package, read_experiment):

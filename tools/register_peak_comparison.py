@@ -130,17 +130,17 @@ def register(root, record, *, runner=None):
     if home.resolve() != home or final.resolve() != final:
         raise ValueError('工作台目录越界')
     home.mkdir(parents=True, exist_ok=True)
-    if history and final.exists():
+    if final.exists():
         previous = ResultPackage(root, package_id).remote_index
-        groups = [sample['group'] for sample in summary['samples']]
-        views_current = all(
+        groups = [sample['group'] for sample in summary['samples']] if history else []
+        views_current = not history or all(
             previous.get('cases', {}).get(sid, {}).get('view', {}).get('groups') == groups for sid in ids
         )
         if (
             views_current
             and previous.get('source') == source
             and previous.get('files') == versions
-            and previous.get('exploration') == summary
+            and (previous.get('exploration') == summary if history else previous.get('comparison_job_id') == job_id)
         ):
             return {'package_id': package_id, 'sample_ids': ids, 'summary': summary, 'reused': True}
 
@@ -176,7 +176,7 @@ def register(root, record, *, runner=None):
         write_table(folder, 'qc.tsv', qc, *QC_COLUMNS)
         write_table(folder, 'peak_qc.tsv', peak_qc)
         (folder / 'source.json').write_text(json.dumps(source) + '\n', encoding='utf-8')
-        index = {'source': source, 'files': versions}
+        index = {'source': source, 'files': versions, 'comparison_job_id':job_id}
         if history:
             index['exploration'] = summary
         (folder / REMOTE_INDEX).write_text(json.dumps(index) + '\n', encoding='utf-8')

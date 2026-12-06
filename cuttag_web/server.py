@@ -33,7 +33,7 @@ from .agent import drive_agent
 from .pipeline import PipelineRunner, MIMES as PIPELINE_ARTIFACTS, STAGES as PIPELINE_STAGES, sha256
 from .qc_evidence import SCHEMA as QC_SCHEMA
 from .result_packages import IDENTIFIER as PACKAGE_IDENTIFIER, PACKAGE_HOME, ResultPackage, install_demo_package, package_ids, supercomputer_source, value
-from .sample_context import FIELDS as SAMPLE_CONTEXT_FIELDS, IMAGE_ID, MAX_CONTEXT_REQUEST, SampleContext
+from .sample_context import FIELDS as SAMPLE_CONTEXT_FIELDS, IMAGE_ID, MAX_CONTEXT_REQUEST, SampleContext, checked_context
 from .supercomputer_files import (
     READ_BLOCK, RemoteFile, RemoteFileUnavailable, SSHUnavailable, delivery_directories, read_config,
 )
@@ -41,7 +41,7 @@ from .supercomputer_login import SupercomputerLogin
 from .supercomputer_results import SupercomputerResults, synchronize
 from .supercomputer_ssh import SSH_HOST, SupercomputerSSH, config_text, legacy_ssh_settings, parse_ssh_config, read_ssh_settings
 from . import supercomputer_comparison as remote_comparison
-from . import differential
+from . import differential, sample_library
 from . import supercomputer_fastq as remote_fastq
 from . import supercomputer_rerun as cluster
 from .track_review import compare_evidence, make_qc_evidence, review_adaptive_pair, review_baseline, review_evidence
@@ -245,6 +245,10 @@ class Workbench:
         return sample
 
     def sample_context_source(self, sample_id, package=None):
+        catalog = sample_library.catalog(self.root)
+        sheet = catalog.get('samples', {}).get(sample_id)
+        history = next((r for r in differential.config(self.root).get('samples', [])
+                        if r['sample_id'] == sample_id), None)
         try:
             settings, rows = remote_fastq.configured_samples(self.root)
         except (OSError, ValueError, TypeError, KeyError):
@@ -261,6 +265,10 @@ class Workbench:
         elif registered:
             sample = registered
             same_inputs = True
+        elif history or sheet:
+            sample = history or sheet
+            identity = ('history', sample_id, sample.get('history'), sample.get('batch'))
+            same_inputs = False
         else:
             sample = {}
             same_inputs = False
@@ -270,7 +278,15 @@ class Workbench:
                 self.sample_path(sample_id)
         if same_inputs:
             identity = ('remote', sample_id, *(registered.get(key, '') for key in ('data', 'batch', 'reference', 'control_id')))
-        return SampleContext(self.root, identity), sample
+        context = SampleContext(self.root, identity)
+        if (sheet and sample.get('batch') == sheet['batch']
+                and (not package or package.from_supercomputer and not sample_library.paired(package))):
+            shared = SampleContext(self.root, ('catalog', catalog['id'], sample_id, sheet['batch']))
+            with self.lock:
+                shared.inherit(context)
+            context = shared
+            sample = {**sample, **sheet}
+        return context, sample
 
     def sample_context(self, sample_id, package_id=None, changes=None, image_id=None):
         package = ResultPackage(self.root, package_id) if package_id else None
@@ -282,6 +298,10 @@ class Workbench:
             if value(sample, alias):
                 source.setdefault(key, value(sample, alias))
         with self.lock:
+            if sample.get('alias') and isinstance(changes, dict) and 'biological_replicates' in (changes.get('confirmed') or []):
+                fields = checked_context(changes.get('values'))
+                if not all(value(fields, k) for k in ('group', 'biological_replicate')):
+                    raise ValueError('确认分组与独立重复前，请填写实验分组和独立来源编号。可取消勾选并保存草稿。')
             record = context.read() if changes is None else context.save(changes)
         review_path = f'/api/result-packages/{package.id}/{sample_id}/review' if package else None
         return {'sample_id': sample_id, 'control_id': value(sample, 'control_id'), 'batch': value(sample, 'batch'),
@@ -481,9 +501,10 @@ class Workbench:
             progress('failed', str(exc), 'failed')
 
     def comparison_experiment(self, package, sample_id):
-        context, _ = self.sample_context_source(sample_id, package)
+        context, sample = self.sample_context_source(sample_id, package)
         record = context.read()
-        return {**record['values'], 'replicate_confirmed': 'biological_replicates' in record['confirmed']}
+        source = {k: sample[k] for k in ('target', 'condition', 'antibody') if sample.get('alias') and k in sample}
+        return {**source, **record['values'], 'replicate_confirmed': 'biological_replicates' in record['confirmed']}
 
     def start_remote_comparison(self, package_id, sample_id, other_package):
         package = ResultPackage(self.root, package_id)
@@ -2118,7 +2139,7 @@ def handler_for(workbench, static_root):
         def do_GET(self):
             path = unquote(urlsplit(self.path).path)
             loopback = {f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}'}
-            if (path.startswith(('/api/result-packages', '/api/runs/', '/api/supercomputer-results', '/api/sample-context/'))
+            if (path.startswith(('/api/library', '/api/differential', '/api/result-packages', '/api/runs/', '/api/supercomputer-results', '/api/sample-context/'))
                     and self.headers.get('Host') not in loopback):
                 return self.send(403, {'error': '仅接受本地页面的请求'})
             try:
@@ -2138,6 +2159,13 @@ def handler_for(workbench, static_root):
                     return self.send(200, workbench.supercomputer_fastq_status())
                 if path == '/api/supercomputer-results/history-comparison':
                     return self.send(200, workbench.history_comparison_options())
+                if path == '/api/library':
+                    with workbench.lock:
+                        return self.send(200, sample_library.library(workbench))
+                if path == '/api/library/confirmations':
+                    with workbench.lock:
+                        rows = sample_library.confirmations(workbench)
+                    return self.send(200, json.dumps(rows, ensure_ascii=False, indent=2), filename='confirmed-samples.json')
                 if path == '/api/differential':
                     return self.send(200, workbench.differential_options())
                 match = re.fullmatch(r'/api/differential/(run-[0-9a-f]{12})/([A-Za-z0-9_.-]+)',path)

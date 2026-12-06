@@ -104,6 +104,14 @@ class SampleContext:
         if self.path.resolve() != self.path or self.path.is_symlink() or self.assets.resolve() != self.assets:
             raise ValueError('实验信息存放位置无效')
 
+    def inherit(self, previous):
+        if not self.path.exists() and previous.path.exists():
+            for image in previous.read()['images']:
+                identifier = image['id']
+                path, _ = previous.image(identifier)
+                write_private(self.assets / identifier, path.read_bytes())
+            write_private(self.path, previous.path.read_bytes())
+
     def read(self):
         raw = {}
         if self.path.exists():
