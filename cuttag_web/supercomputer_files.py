@@ -5,6 +5,7 @@ import re
 import shlex
 import subprocess
 from pathlib import Path, PurePosixPath
+from threading import BoundedSemaphore
 from types import SimpleNamespace
 
 from .supercomputer_ssh import SupercomputerSSH
@@ -13,6 +14,8 @@ from .supercomputer_ssh import SupercomputerSSH
 IDENTIFIER = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,119}'
 CONFIG = Path('.local/supercomputer_results.json')
 READ_BLOCK = 1024 * 1024
+# IGV opens several tracks in parallel. Leave channels available for job polling.
+READ_SLOTS = BoundedSemaphore(5)
 REMOTE_INDEX = 'remote-index.json'
 
 
@@ -126,7 +129,8 @@ class RemoteDirectory(SupercomputerSSH):
 
     def read_only(self, script, *, timeout, error):
         try:
-            result = subprocess.run(self.command(script), capture_output=True, timeout=timeout)
+            with READ_SLOTS:
+                result = subprocess.run(self.command(script), capture_output=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SSHUnavailable('暂时无法读取超算，请检查 SSH 连接。') from exc
         if result.returncode == 255:

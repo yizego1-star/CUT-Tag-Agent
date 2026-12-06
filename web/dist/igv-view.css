@@ -6,3 +6,4 @@ body { margin: 0; padding: 8px; font: 13px/1.5 system-ui, sans-serif; color: #24
 #igv-loci button:hover, #igv-loci button:focus-visible { background: #eef7fc; }
 #igv-status { margin: 4px 0; }
 #igv-browser { min-width: 480px; }
+#igv-browser.paired-tracks { min-width: 0; }

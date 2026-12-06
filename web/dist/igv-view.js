@@ -24,6 +24,7 @@ async function loadBrowser() {
   const visibleTracks = packageRerun ? rerunTracks(tracks) : tracks;
   const guide = document.querySelector("#igv-guide");
   if (groups?.length === 2) {
+    document.querySelector("#igv-browser").classList.add("paired-tracks");
     guide.textContent = `蓝色为 ${groups[0]}，绿色为 ${groups[1]}。两条信号使用相同纵轴，各自下方是候选峰。`;
     guide.hidden = false;
   } else if (comparison) {
@@ -62,4 +63,9 @@ async function loadBrowser() {
 
 loadBrowser().catch(error => {
   status.textContent = packageId ? `结果包轨道加载失败。${error.message}` : `轨道加载失败。可使用 IGV Desktop 会话查看。 ${error.message}`;
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.textContent = "重新加载轨道";
+  retry.addEventListener("click", () => location.reload());
+  status.append(" ", retry);
 });

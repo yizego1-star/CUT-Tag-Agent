@@ -453,7 +453,7 @@ function renderExploration(data, prefix, frame) {
     <div class="table-wrap"><table aria-label="探索性区域"><thead><tr><th>位置</th><th>${escape(a.group)} CPM</th><th>${escape(b.group)} CPM</th><th>B 减 A</th></tr></thead>
     <tbody>${(data.examples || []).map((r, i) => `<tr><th scope="row"><button type="button" class="button secondary" data-explore-region="${i}" title="在轨道中查看">${escape(r.chrom)}:${count(Number(r.start) + 1)}–<wbr>${count(Number(r.end))}</button></th><td>${cpm(r.CPM_A)}</td><td>${cpm(r.CPM_B)}</td><td>${cpm(r.CPM_B_minus_A)}</td></tr>`).join("")}</tbody></table></div>
     <div class="library-files"><a href="${prefix}/downstream/descriptive_peaks" download>下载全部区域比较</a><a href="${prefix}/downstream/counts" download>原始片段计数</a><a href="${prefix}/downstream/consensus_peaks" download>统一峰集 BED</a></div>
-    ${data.publication?`<details class="log-preview"><summary>已并列交付 · Slurm ${escape(data.job_id)}</summary><p style="overflow-wrap:anywhere">delivery/${escape(data.publication.archive)}<br>SHA-256 ${escape(data.publication.sha256)}</p></details>`:''}
+    ${data.publication ? `<details class="log-preview"><summary>已并列交付 · Slurm ${escape(data.job_id)}</summary><p>delivery/${escape(data.publication.archive)}<br>SHA-256 ${escape(data.publication.sha256)}</p></details>` : ""}
     </section><section class="library-section" id="exploration-tracks"><h3>两个样本的同尺度轨道</h3><div class="igv-view-area"><iframe class="igv-comparison" loading="lazy" src="${frame}" title="两组探索性比较的 IGV 轨道"></iframe></div></section>`;
 }
 

@@ -330,6 +330,7 @@ summary { padding: 12px 0; color: var(--accent); font-size: 13px; }
 #history-contrasts .library-section-heading + .library-section-heading { border-top: 1px solid var(--line); }
 .exploration-summary .table-wrap, .exploration-summary .library-files { margin-bottom: 12px; }
 .exploration-summary h3 { margin-top: 18px; }
+.exploration-summary .log-preview p { overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .exploration-summary table { table-layout: fixed; }
   .exploration-summary :is(th, td) { padding: 8px 4px; white-space: normal; overflow-wrap: anywhere; }
