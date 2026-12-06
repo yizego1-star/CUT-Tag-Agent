@@ -561,3 +561,23 @@ html:has(.result-viewer[open]) { overflow: hidden; }
 .result-plot.heatmap { max-width:480px; }
 .result-heading { margin-top:24px; }
 .pipeline-metrics { margin:16px 0 10px; }
+
+#difference-content { overflow-wrap: anywhere; }
+#difference-content h2, #difference-content h4 { margin: 14px 0 6px; }
+#difference-content .library-files, #difference-content .log-preview { margin-top: 16px; }
+.difference-cards, .design-fields { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 14px; margin: 14px 0; }
+.design-fields[hidden] { display: none; }
+.difference-card, #difference-rows fieldset { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 6px; }
+.difference-note { border-left: 3px solid #17658d; background: var(--soft); padding: 12px; margin: 12px 0; }
+#difference-rows fieldset { margin: 10px 0; }
+#difference-rows legend { font-weight: 600; }
+#difference-rows select { width: auto; }
+#difference-target { max-width: 320px; }
+#difference-form, #difference-tally, #difference-demo { margin-top: 10px; }
+#difference-tally { margin-bottom: 10px; }
+.difference-confirm { display: flex; align-items: baseline; gap: 8px; margin-top: 15px; }
+.difference-confirm input { width: 16px; height: 16px; margin: 0; flex: 0 0 auto; accent-color: var(--accent); }
+.difference-card :is(th,td) { padding: 7px 4px; white-space: normal; }
+@media(max-width: 700px) {
+  .difference-cards, .design-fields { grid-template-columns: minmax(0,1fr); }
+}

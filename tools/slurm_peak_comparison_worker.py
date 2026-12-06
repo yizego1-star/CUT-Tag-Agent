@@ -64,7 +64,7 @@ def count_lines(path):
         return sum(1 for _ in stream)
 
 
-def historical_sample(sample, sizes, tmp):
+def historical_sample(sample, sizes, tmp, *, count_only=False):
     """Reuse a previously pair-filtered alignment. Derive every measurement from it."""
     import numpy as np
     import pysam
@@ -149,6 +149,12 @@ def historical_sample(sample, sizes, tmp):
             c, a, b = row.split()[:3]
             regions[c].append((int(a), int(b)))
             out.write(f'{c}\t{a}\t{b}\n')
+    if count_only:
+        with pysam.AlignmentFile(selected, 'rb') as bam:
+            if not bam.mapped or bam.mapped % 2:
+                raise ValueError('有效双端片段数异常')
+            sample.update(effective_fragments=bam.mapped // 2, peak_count=count_lines(peaks), commands=commands)
+        return {'bam': selected, 'peaks': peaks}
     bigwig = work / 'signal.bw'
     seen = overlaps = 0
     with pysam.AlignmentFile(selected, 'rb') as bam, pyBigWig.open(str(bigwig), 'w') as bw:
@@ -219,6 +225,75 @@ def descriptive_table(results, samples):
     return directions
 
 
+def count_matrix(job, tmp, results, samples, files, sorted_peaks, run):
+    ids = [sample['sample_id'] for sample in samples]
+    feature_counts = shutil.which('featureCounts')
+    if not feature_counts:
+        raise ValueError('未找到已部署的 featureCounts')
+    version_text = subprocess.check_output([feature_counts, '-v'], stderr=subprocess.STDOUT, text=True).strip()
+    version_number = re.search(r'\bv?(\d+)\.(\d+)\.(\d+)\b', version_text)
+    if not version_number:
+        raise ValueError('无法核对 featureCounts 版本')
+    paired_flags = ['-p']
+    if tuple(map(int, version_number.groups())) >= (2, 0, 2):
+        paired_flags.append('--countReadPairs')
+    threads = str(min(int(os.environ['SLURM_CPUS_PER_TASK']), 24))
+    both = tmp / 'both.bed'
+    with both.open('wb') as stream:
+        for bed in sorted_peaks:
+            with bed.open('rb') as part:
+                shutil.copyfileobj(part, stream)
+    sorted_both, merged = tmp / 'both.sorted.bed', tmp / 'both.merged.bed'
+    run(['bedtools', 'sort', '-i', both], sorted_both)
+    run(['bedtools', 'merge', '-i', sorted_both], merged)
+
+    consensus, saf = results / 'consensus_peaks.bed', tmp / 'peaks.saf'
+    with merged.open() as inp, consensus.open('w') as bed, saf.open('w') as annotation:
+        annotation.write('GeneID\tChr\tStart\tEnd\tStrand\n')
+        for number, line in enumerate(inp, 1):
+            chrom, start, end = line.strip().split('\t')
+            peak_id = f'peak_{number:07d}'
+            bed.write(f'{chrom}\t{start}\t{end}\t{peak_id}\n')
+            annotation.write(f'{peak_id}\t{chrom}\t{int(start) + 1}\t{end}\t.\n')
+
+    raw_counts = job / 'featureCounts.tsv'
+    run([feature_counts, '-F', 'SAF', *paired_flags, '-B', '-C', '-T', threads,
+         '-a', saf, '-o', raw_counts, *(item['bam'] for item in files)])
+    counts = results / 'counts.tsv'
+    sums = [0] * len(ids)
+    with raw_counts.open() as raw, consensus.open() as peaks, counts.open('w') as out:
+        reader = csv.reader(raw, delimiter='\t')
+        next(reader)
+        header = next(reader)
+        expected_bams = [str(item['bam']) for item in files]
+        if header != ['Geneid', 'Chr', 'Start', 'End', 'Strand', 'Length', *expected_bams]:
+            raise ValueError('featureCounts 列顺序与输入 BAM 不符')
+        out.write('peak_id\t' + '\t'.join(ids) + '\n')
+        matrix_rows = 0
+        for row, region in zip_longest(reader, peaks):
+            if row is None or region is None:
+                raise ValueError('计数矩阵与统一峰集的行数不同')
+            chrom, start, end, peak_id = region.strip().split('\t')
+            numbers = [int(value) for value in row[6:]]
+            if row[:4] != [peak_id, chrom, str(int(start) + 1), end] or len(numbers) != len(ids) or min(numbers) < 0:
+                raise ValueError('featureCounts 坐标、顺序或计数无效')
+            sums = [a + b for a, b in zip(sums, numbers)]
+            out.write('\t'.join([peak_id, *map(str, numbers)]) + '\n')
+            matrix_rows += 1
+        if matrix_rows == 0:
+            raise ValueError('计数矩阵没有数据行')
+    with Path(f'{raw_counts}.summary').open() as stream:
+        reader = csv.reader(stream, delimiter='\t')
+        if next(reader) != ['Status', *expected_bams]:
+            raise ValueError('featureCounts 统计表与 BAM 不符')
+        assignment = {row[0]: list(map(int, row[1:])) for row in reader}
+    totals = [sum(column) for column in zip(*assignment.values())]
+    if assignment.get('Assigned') != sums or totals != [sample['effective_fragments'] for sample in samples]:
+        raise ValueError('片段计数和超算质控总数对不上')
+
+    return matrix_rows, totals, sums, assignment, version_text
+
+
 def main(source, environment):
     job = Path.cwd()
     plan = json.loads((job / 'plan.json').read_text())
@@ -252,17 +327,6 @@ def main(source, environment):
         files = [delivery_files(directory, sample) for directory, sample in zip((source, second), samples)]
     if files[0]['reference'].read_bytes() != files[1]['reference'].read_bytes():
         raise ValueError('两份交付的参考长度不一致')
-    feature_counts = shutil.which('featureCounts')
-    if not feature_counts:
-        raise ValueError('未找到已部署的 featureCounts')
-    version_text = subprocess.check_output([feature_counts, '-v'], stderr=subprocess.STDOUT, text=True).strip()
-    version_number = re.search(r'\bv?(\d+)\.(\d+)\.(\d+)\b', version_text)
-    if not version_number:
-        raise ValueError('无法核对 featureCounts 版本')
-    paired_flags = ['-p']
-    if tuple(map(int, version_number.groups())) >= (2, 0, 2):
-        paired_flags.append('--countReadPairs')
-    threads = str(min(int(os.environ['SLURM_CPUS_PER_TASK']), 24))
     results = job / 'results'
     results.mkdir()
     commands = []
@@ -291,58 +355,8 @@ def main(source, environment):
             raise ValueError('源峰行数与交付统计不同')
         sorted_peaks.append(sorted_bed)
 
-    both = tmp / 'both.bed'
-    with both.open('wb') as stream:
-        for bed in sorted_peaks:
-            with bed.open('rb') as part:
-                shutil.copyfileobj(part, stream)
-    sorted_both, merged = tmp / 'both.sorted.bed', tmp / 'both.merged.bed'
-    run(['bedtools', 'sort', '-i', both], sorted_both)
-    run(['bedtools', 'merge', '-i', sorted_both], merged)
-
-    consensus, saf = results / 'consensus_peaks.bed', tmp / 'peaks.saf'
-    with merged.open() as inp, consensus.open('w') as bed, saf.open('w') as annotation:
-        annotation.write('GeneID\tChr\tStart\tEnd\tStrand\n')
-        for number, line in enumerate(inp, 1):
-            chrom, start, end = line.strip().split('\t')
-            peak_id = f'peak_{number:07d}'
-            bed.write(f'{chrom}\t{start}\t{end}\t{peak_id}\n')
-            annotation.write(f'{peak_id}\t{chrom}\t{int(start) + 1}\t{end}\t.\n')
-
-    raw_counts = job / 'featureCounts.tsv'
-    run([feature_counts, '-F', 'SAF', *paired_flags, '-B', '-C', '-T', threads,
-         '-a', saf, '-o', raw_counts, *(item['bam'] for item in files)])
-    counts = results / 'counts.tsv'
-    sums = [0, 0]
-    with raw_counts.open() as raw, consensus.open() as peaks, counts.open('w') as out:
-        reader = csv.reader(raw, delimiter='\t')
-        next(reader)
-        header = next(reader)
-        expected_bams = [str(item['bam']) for item in files]
-        if header != ['Geneid', 'Chr', 'Start', 'End', 'Strand', 'Length', *expected_bams]:
-            raise ValueError('featureCounts 列顺序与输入 BAM 不符')
-        out.write('peak_id\t' + '\t'.join(ids) + '\n')
-        matrix_rows = 0
-        for row, region in zip_longest(reader, peaks):
-            if row is None or region is None:
-                raise ValueError('计数矩阵与统一峰集的行数不同')
-            chrom, start, end, peak_id = region.strip().split('\t')
-            numbers = [int(value) for value in row[6:]]
-            if row[:4] != [peak_id, chrom, str(int(start) + 1), end] or len(numbers) != 2 or min(numbers) < 0:
-                raise ValueError('featureCounts 坐标、顺序或计数无效')
-            sums = [a + b for a, b in zip(sums, numbers)]
-            out.write(f'{peak_id}\t{numbers[0]}\t{numbers[1]}\n')
-            matrix_rows += 1
-        if matrix_rows == 0:
-            raise ValueError('计数矩阵没有数据行')
-    with Path(f'{raw_counts}.summary').open() as stream:
-        reader = csv.reader(stream, delimiter='\t')
-        if next(reader) != ['Status', *expected_bams]:
-            raise ValueError('featureCounts 统计表与 BAM 不符')
-        assignment = {row[0]: list(map(int, row[1:])) for row in reader}
-    totals = [sum(column) for column in zip(*assignment.values())]
-    if assignment.get('Assigned') != sums or totals != [sample['effective_fragments'] for sample in samples]:
-        raise ValueError('片段计数和超算质控总数对不上')
+    matrix_rows, totals, sums, assignment, version_text = count_matrix(job, tmp, results, samples, files, sorted_peaks, run)
+    threads = str(min(int(os.environ["SLURM_CPUS_PER_TASK"]), 24))
 
     overlap_counts = []
     for current, other in (sorted_peaks, sorted_peaks[::-1]):

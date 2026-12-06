@@ -37,6 +37,9 @@ def inventory(job, receipt):
     source = job / 'results'
     if 'summary' in receipt:
         name = 'comparison_' + '_'.join(receipt['summary']['sample_ids'])
+        if receipt['summary'].get('analysis') == 'differential':
+            mode = 'synthetic' if receipt['summary']['synthetic'] else 'confirmed'
+            name = f'differential_{mode}'
         expected = {key: info['sha256'] for key, info in receipt['files'].items()}
     elif 'metadata_sha256' in receipt:
         name = receipt['target'] + ('_IgG' if receipt['control'] else '_target-only') + '_hg38_cuttag'

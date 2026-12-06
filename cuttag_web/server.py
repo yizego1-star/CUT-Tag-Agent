@@ -41,6 +41,7 @@ from .supercomputer_login import SupercomputerLogin
 from .supercomputer_results import SupercomputerResults, synchronize
 from .supercomputer_ssh import SSH_HOST, SupercomputerSSH, config_text, legacy_ssh_settings, parse_ssh_config, read_ssh_settings
 from . import supercomputer_comparison as remote_comparison
+from . import differential
 from . import supercomputer_fastq as remote_fastq
 from . import supercomputer_rerun as cluster
 from .track_review import compare_evidence, make_qc_evidence, review_adaptive_pair, review_baseline, review_evidence
@@ -495,6 +496,17 @@ class Workbench:
             raise ValueError('请选择已登记的探索性比较')
         return self.submit_comparison(plan, [])
 
+    def start_differential(self, payload):
+        with self.lock:
+            plan = differential.plan(self.root, payload, self.comparison_experiment)
+            return self.submit_comparison(plan, [])
+
+    def differential_options(self):
+        configured = bool(differential.config(self.root))
+        samples = differential.inventory(self.root,self.comparison_experiment) if configured else {}
+        return {'configured': configured, 'samples': [differential.sample_view(s) for s in samples.values()],
+                'results': differential.results(self.root)}
+
     def history_comparison_options(self):
         options = []
         for key, plan in remote_comparison.history_plans(self.root).items():
@@ -552,6 +564,8 @@ class Workbench:
                 raise ValueError('超算未连接。请先完成 SSH 登录。')
             at = now()
             message = 'Agent 正在提交超算，核对两份输入并按统一口径比较。'
+            if plan.get('stage') == differential.STAGE:
+                message = 'Agent 正在提交多样本计数与差异分析。'
             title = (
                 plan['target'] + ' · ' + plan['comparison_label']
                 if not source_packages
@@ -603,7 +617,10 @@ class Workbench:
         initial = self.get_run(run_id)['remote_comparison']
         job_id = initial.get('job_id')
         try:
-            job = remote_comparison.ComparisonJob(self.root, initial['plan'], ssh_identity=initial['ssh_identity'])
+            multi = initial['plan'].get('stage') == differential.STAGE
+            runner = differential.Job if multi else remote_comparison.ComparisonJob
+            job = runner(self.root, initial['plan'], ssh_identity=initial['ssh_identity'])
+            artifacts = '设计、计数、差异峰和富集表' if multi else '共同峰、片段计数和一致性'
             while True:
                 try:
                     if not job_id:
@@ -611,9 +628,9 @@ class Workbench:
                         progress('submitted', f'Agent 已提交 Slurm 作业 {job_id}。', job_id=job_id)
                     state = job.status(job_id)
                     if state == 'COMPLETED':
-                        progress('receiving', '超算计算完成，Agent 正在核对并登记共同峰、计数和一致性。')
+                        progress('receiving', f'超算计算完成，Agent 正在核对并登记{artifacts}。')
                         result = job.collect(job_id, initial['source_packages'])
-                        progress('received', '结果已回传，已核对共同峰、片段计数和一致性。', 'external_results_received',
+                        progress('received', f'结果已回传，已核对{artifacts}。', 'external_results_received',
                                  result_package=result['package_id'], summary=result['summary'])
                         return
                     if state == 'CANCELLED':
@@ -622,7 +639,7 @@ class Workbench:
                     if state == 'RUNNING':
                         message = (
                             job.progress_message(job_id)
-                            if initial['plan'].get('stage') == 'historical_comparison'
+                            if multi or initial['plan'].get('stage') == 'historical_comparison'
                             else '超算正在用 BEDTools、featureCounts 和 deepTools 计算。'
                         )
                         progress('calculating', message)
@@ -2121,6 +2138,12 @@ def handler_for(workbench, static_root):
                     return self.send(200, workbench.supercomputer_fastq_status())
                 if path == '/api/supercomputer-results/history-comparison':
                     return self.send(200, workbench.history_comparison_options())
+                if path == '/api/differential':
+                    return self.send(200, workbench.differential_options())
+                match = re.fullmatch(r'/api/differential/(run-[0-9a-f]{12})/([A-Za-z0-9_.-]+)',path)
+                if match:
+                    asset = differential.file(workbench.root, match[1], match[2])
+                    return self.send_file(asset, 'application/octet-stream', filename=match[1]+'_'+match[2])
                 if path == '/api/result-packages':
                     packages = package_ids(workbench.root)
                     return self.send(200, {'packages': packages, 'supercomputer_packages': [
@@ -2299,6 +2322,10 @@ def handler_for(workbench, static_root):
                     return self.send(400, {'error': 'SSH 登录参数无效。'})
                 if path == '/api/supercomputer-results/sync' and payload == {}:
                     return self.send(200, workbench.synchronize_supercomputer())
+                if path == '/api/differential' and isinstance(payload,dict):
+                    if self.headers.get('Origin') != 'http://' + host:
+                        return self.send(403, {'error':'请从本机工作台确认设计'})
+                    return self.send(201,workbench.start_differential(payload))
                 if path == '/api/supercomputer-results/fastq' and isinstance(payload, dict) and (
                         not payload or set(payload) == {'sample_id'} and isinstance(payload['sample_id'], str)):
                     if self.headers.get('Origin') != "http://" + host:

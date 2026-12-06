@@ -1,0 +1,161 @@
+import copy
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from cuttag_web import differential
+from cuttag_web.server import Workbench
+from cuttag_web.supercomputer_files import CONFIG
+from tools.differential_design import digest
+
+
+class DifferentialTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        samples = [
+            dict(
+                sample_id=f'{group}{i}',
+                history=f'/team/input/{group}{i}',
+                bam_bytes=20,
+                group=group,
+                condition='control',
+                batch=f'batch{i}',
+                protocol='method',
+                antibody='antibody',
+                target='mark',
+            )
+            for group in ('X', 'Y')
+            for i in (1, 2, 3)
+        ]
+        cfg = {
+            'directory': 'team/project/results',
+            'rerun': {
+                'directory': 'team/project_agent_reruns',
+                'partition': 'cpu',
+                'cpus': 4,
+                'memory': '4G',
+                'time': '01:00:00',
+                'source_job': '100',
+            },
+            'differential': {'rscript': '/team/software/Rscript', 'samples': samples},
+        }
+        (self.root / CONFIG).parent.mkdir()
+        (self.root / CONFIG).write_text(json.dumps(cfg))
+        self.app = Workbench(self.root)
+        records = self.app.differential_options()['samples']
+        entries = []
+        for row in records:
+            row.pop('target')
+            entries.append(
+                {
+                    **row,
+                    'side': 'A' if row['group'] == 'X' else 'B',
+                    'biological_replicate': 'bio-' + row['sample_id'],
+                }
+            )
+        self.request = dict(mode='confirmed', confirmed=True, samples=entries)
+        ref = self.root / '.local/reference/GO_Biological_Process_2025.gmt'
+        ref.parent.mkdir()
+        ref.write_bytes(b'synthetic-gmt')
+        mock = patch.object(differential, 'GO_SHA', hashlib.sha256(ref.read_bytes()).hexdigest())
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def plan(self, request):
+        return differential.plan(self.root, request, self.app.comparison_experiment)
+
+    def test_confirmed_multisample_request_is_stable_and_resumes(self):
+        with (
+            patch.object(Workbench, 'watch_remote_comparison') as watch,
+            patch('cuttag_web.server.SupercomputerSSH.control', return_value=True),
+        ):
+            run = self.app.start_differential(self.request)
+            plan = run['remote_comparison']['plan']
+            self.assertFalse(plan['synthetic'])
+            self.assertEqual(len(plan['samples']), 6)
+            self.assertEqual(plan['formula'], '~ batch + side')
+            self.assertEqual(plan['design_digest'], digest(plan['samples']))
+            self.request['samples'].reverse()
+            self.assertEqual(self.app.start_differential(self.request)['id'], run['id'])
+            watch.assert_called_once_with(run['id'])
+            self.app.runs[run['id']]['remote_comparison']['job_id'] = '123'
+            self.app.save(self.app.runs[run['id']])
+            app = Workbench(self.root)
+        with patch.object(differential, 'Job') as job:
+            job.return_value.status.return_value = 'COMPLETED'
+            job.return_value.collect.return_value = dict(package_id=None, summary={'consensus_peaks': 10})
+            app.drive_remote_comparison(run['id'])
+            job.return_value.submit.assert_not_called()
+            job.return_value.collect.assert_called_once_with('123', [])
+        result = app.get_run(run['id'])
+        self.assertEqual(result['status'], 'external_results_received')
+        self.assertEqual(result['remote_comparison']['stages_complete'], 3)
+        self.assertEqual(result['actual_model_requests'], 0)
+
+    def test_confirmation_and_replication_required(self):
+        bad = [
+            {**self.request, 'confirmed': False},
+            {**self.request, 'confirmed': 'yes'},
+            {**self.request, 'samples': self.request['samples'][2:]},
+        ]
+        for fields in (
+            {'biological_replicate': '未知'},
+            {'biological_replicate': 'bio-X2'},
+            {'revision': 'bad'},
+            {'history': '/other'},
+            {'sample_id': 'not-registered'},
+            {'condition': 'other'},
+            {'group': 'other'},
+            {'protocol': 'other'},
+            {'antibody': 'other'},
+        ):
+            item = copy.deepcopy(self.request)
+            item['samples'][0].update(fields)
+            bad.append(item)
+        for request in bad:
+            with self.subTest(req=request), self.assertRaises(ValueError):
+                self.plan(request)
+
+    def test_confounded_batch_and_residual_degrees_of_freedom(self):
+        for batches in (['X'] * 3 + ['Y'] * 3, ['1', '2', '3', '3', '4', '5']):
+            for row, b in zip(self.request['samples'], batches):
+                row['batch'] = b
+            with self.assertRaisesRegex(ValueError, '批次'):
+                self.plan(self.request)
+        for row in self.request['samples']:
+            row['batch'] = 'single'
+        self.assertEqual(self.plan(self.request)['formula'], '~ side')
+
+    def test_synthetic_has_separate_sample_ids_and_rejects_extra_parameters(self):
+        plan = self.plan({'mode': 'synthetic'})
+        self.assertTrue(plan['synthetic'])
+        self.assertTrue(all('history' not in s for s in plan['samples']))
+        with self.assertRaises(ValueError):
+            self.plan({'mode': 'synthetic', 'samples': self.request['samples']})
+        with patch.object(differential, 'GO_SHA', 'different'), self.assertRaisesRegex(ValueError, '词库'):
+            self.plan({'mode': 'synthetic'})
+
+    def test_tampered_receipt_cannot_be_registered(self):
+        plan = {**self.plan(self.request), 'run_id': 'run-123456789012'}
+        job = differential.Job(self.root, plan)
+        summary = dict(
+            job_id='123',
+            analysis='differential',
+            design=plan['design_digest'],
+            sample_ids=[s['sample_id'] for s in plan['samples']],
+            consensus_peaks=1,
+            sides={'A': 1},
+            **{
+                k: plan[k] for k in ('target', 'groups', 'synthetic', 'go_sha256', 'worker_sha256', 'formula')
+            },
+        )
+        for delta in ({'synthetic': True}, {'design': 'stale'}, {'job_id': '124'}, {'schema': 2}):
+            wrong = {'summary': {**summary, **delta}, 'files': dict.fromkeys(differential.REQUIRED)}
+            with patch.object(job, 'in_job', return_value=json.dumps(wrong)), self.assertRaises(ValueError):
+                job.collect('123', [])
+        self.assertEqual(differential.results(self.root), [])

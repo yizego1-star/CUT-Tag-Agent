@@ -23,7 +23,7 @@
     </aside>
     <main id="main-content" tabindex="-1">
       <section class="view" id="view-workspace" aria-labelledby="workspace-heading">
-        <div class="page-heading"><h1 id="workspace-heading">分析工作台</h1><button class="button secondary" data-go="result-packages">导入计算结果</button></div>
+        <div class="page-heading"><h1 id="workspace-heading">分析工作台</h1><div class="section-actions"><button class="button primary" data-go="differential">多样本差异分析</button><button class="button secondary" data-go="result-packages">导入计算结果</button></div></div>
         <div class="workspace-layout">
           <section class="task-section" id="workspace-task-panel" aria-labelledby="task-heading">
             <h2 id="task-heading"><label for="sample-select">选择样本</label></h2>
@@ -72,6 +72,10 @@
         <div class="page-heading"><h1 id="samples-heading">样本库</h1><button class="button secondary" type="button" data-go="result-packages">导入计算结果</button></div>
         <div id="samples-content"><p class="muted">正在读取样本…</p></div>
       </section>
+      <section class="view" id="view-differential" aria-labelledby="difference-heading" hidden>
+        <div class="page-heading"><h1 id="difference-heading">多样本差异分析</h1><a class="text-button" href="#result-packages">连接与同步</a></div>
+        <div id="difference-content"></div>
+      </section>
       <section class="view" id="view-result-packages" aria-labelledby="packages-heading" hidden>
         <div class="page-heading"><h1 id="packages-heading">导入计算结果</h1><button class="text-button" type="button" data-go="samples">返回样本库</button></div>
         <section class="library-section" id="supercomputer-access" aria-labelledby="supercomputer-access-heading">
@@ -114,6 +118,7 @@
           <p id="supercomputer-sync-status" class="field-help" role="status"></p>
           <a class="settings-import-link" id="settings-import-packages" href="#result-packages" hidden>导入计算结果</a>
         </section>
+        <section class="library-section"><a class="button secondary" href="#differential">多样本差异分析</a></section>
         <section class="library-section" id="history-contrasts" hidden aria-label="探索性比较"></section>
         <section class="library-section" id="remote-packages-section" aria-label="已登记的结果包">
           <div class="library-section-heading">

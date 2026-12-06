@@ -392,6 +392,7 @@ def receive_results(root, remote, *, complete=False, expected=None):
 
 def synchronize(root, remote):
     from .supercomputer_comparison import sync_published
+    from .differential import sync as sync_differential
     from .supercomputer_rerun import ConnectionUnavailable
 
     packages, errors = {}, []
@@ -406,6 +407,10 @@ def synchronize(root, remote):
         sync_published(root, result)
     except (OSError, ValueError, TypeError, KeyError, ConnectionUnavailable) as exc:
         errors.append({'folder': '探索性比较', 'message': str(exc)})
+    try:
+        sync_differential(root, result)
+    except (OSError, ValueError, TypeError, KeyError, ConnectionUnavailable) as exc:
+        errors.append({'folder': '多样本差异分析', 'message': str(exc)})
     return result
 
 

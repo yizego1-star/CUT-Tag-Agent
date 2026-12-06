@@ -18,7 +18,7 @@ const state = { samples: [], runs: [], archivedRunIds: new Set(), setup: {}, sel
   supercomputerSyncing: false, supercomputerCheck: 0, ssh: {connection: null, config: null, login: {}, busy: false, poll: null},
   firstPass: {inputs: [], intent: null, submitting: null, error: null, configError: ""} };
 const views = { workspace: "分析工作台", samples: "样本库", history: "运行记录", settings: "接入设置",
-  "result-packages": "导入计算结果", "rerun-results": "重跑前后对比" };
+  "result-packages": "导入计算结果", "rerun-results": "重跑前后对比", differential: "多样本差异分析" };
 const taskNames = {review:"单样本分析 · Agent", pipeline:"FASTQ 分析与模型复核",
   normalization:"预设 · CPM 与 Spike-in 标准化", igg:"预设 · IgG 对照检查", paired_agent:"配对样本分析 · Agent"};
 const sampleTabs = ["results", "report", "files"];
@@ -32,7 +32,7 @@ const needsRemoteReassessment = run => Boolean(run?.remote_rerun?.after && !run.
 const listedRun = (run) => activeRun(run) || !state.archivedRunIds.has(run.id);
 const runLabel = (run) => run.remote_rerun?.after ?
   (activeRun(run) ? "模型复评中" : needsRemoteReassessment(run) ? "模型复评未完成" : "重跑与复评完成") : ({
-    remote_pending: run.remote_comparison ? "超算共同峰计数中" : run.remote_fastq ? "超算首算中" : "超算重算中",
+    remote_pending: run.remote_comparison?.plan?.stage === "differential" ? "超算差异分析中" : run.remote_comparison ? "超算共同峰计数中" : run.remote_fastq ? "超算首算中" : "超算重算中",
     queued: run.mode === "demo" ? "等待演示" : "等待执行", running: ["review", "agent"].includes(run.mode) ? "Agent 运行中" : run.baseline_ready ? "质控复核中" : run.mode === "demo" ? "演示进行中" : "计算中",
     awaiting_rerun: "待你确认", awaiting_external_results: "待计算同学回传",
     external_results_received: run.remote_rerun || run.remote_fastq || run.remote_comparison ? "超算结果已回传" : "已登记回传结果",
@@ -63,23 +63,25 @@ async function api(path, options = {}) {
 }
 
 function showView(route) {
+  const difference = /^differential(?:\/(run-[0-9a-f]{12}))?$/.exec(route);
   const runId = /^history\/(run-[0-9a-f]{12})$/.exec(route)?.[1] || null;
   const resultPackage = /^result-packages(?:\/([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\/([A-Za-z0-9][A-Za-z0-9_.-]*))?)?$/.exec(route);
   const rerunResult = /^rerun-results\/(?:(run-[0-9a-f]{12})|([A-Za-z0-9][A-Za-z0-9_.-]*)\/([A-Za-z0-9][A-Za-z0-9_.-]*))$/.exec(route);
   const workspace = /^workspace(?:\/([A-Za-z0-9_.-]+)(?:\/([A-Za-z0-9_.-]+))?)?$/.exec(route);
   const library = /^samples(?:\/([A-Za-z0-9_.-]+)(?:\/([A-Za-z0-9_.-]+))?)?$/.exec(route);
   const previousRunId = state.historyRunId;
-  let view = runId ? "history" : resultPackage ? "result-packages" : rerunResult ? "rerun-results" :
+  let view = difference ? "differential" : runId ? "history" : resultPackage ? "result-packages" : rerunResult ? "rerun-results" :
     workspace ? "workspace" : library ? "samples" : route;
   if (!views[view] || (view === "rerun-results" && !rerunResult)) view = "workspace";
   document.querySelectorAll(".view").forEach((node) => { node.hidden = node.id !== "view-" + view; });
   document.querySelectorAll(".nav-item").forEach((node) => {
-    const active = node.dataset.view === (resultPackage ? "samples" : rerunResult ? "workspace" : view);
+    const active = node.dataset.view === (resultPackage ? "samples" : rerunResult || difference ? "workspace" : view);
     node.classList.toggle("active", active);
     if (active) node.setAttribute("aria-current", "page");
     else node.removeAttribute("aria-current");
   });
   document.title = views[view] + " · CUT&Tag";
+  if (difference) loadDifferential(difference[1]);
   $("#history-content").hidden = !!runId;
   $("#history-create").hidden = !!runId;
   $("#history-detail").hidden = !runId;
@@ -554,7 +556,7 @@ async function loadResultPackage(packageId, sampleId) {
     }
     const chosen = packageId || supercomputer_packages[0] || packages[0];
     content.innerHTML = `<div class="field"><label for="result-package-select">结果包</label><select id="result-package-select">
-      ${packages.map(id => `<option value="${escape(id)}" ${id === chosen ? "selected" : ""}>${supercomputer_packages.includes(id) ? "超算交付包 · " : ""}${escape(id)}</option>`).join("")}</select></div>`;
+      ${packages.map(id => `<option value="${escape(id)}" ${id === chosen ? "selected" : ""}>${escape(id)}</option>`).join("")}</select></div>`;
     const {targets} = await api(`/api/result-packages/${encodeURIComponent(chosen)}`);
     if (request !== state.packageLoad) return;
     const selected = sampleId || targets[0].sample_id;
@@ -563,7 +565,8 @@ async function loadResultPackage(packageId, sampleId) {
     const result = await api(resultPackagePath(chosen, selected));
     if (request !== state.packageLoad) return;
     if (result.exploration) content.querySelector('#result-package-target')?.closest('.field')?.remove();
-    status.textContent = "已读取结果包。";
+    const pairCount = packages.filter(id => id.startsWith("comparison-")).length;
+    status.textContent = `${packages.length - pairCount} 份样本结果 · ${pairCount} 份比较结果（含历史版本）。`;
     content.insertAdjacentHTML("beforeend", renderResultPackage(result, chosen));
     if (result.exploration && packageId) content.scrollIntoView({block:'start'});
   } catch (error) {
@@ -753,10 +756,11 @@ async function syncSupercomputerResults() {
   button.disabled = true;
   status.textContent = "正在核对超算交付包并登记摘要…";
   try {
-    const {packages, errors} = await api("/api/supercomputer-results/sync", {method: "POST", body: "{}"});
+    const {packages, errors, differential = []} = await api("/api/supercomputer-results/sync", {method: "POST", body: "{}"});
     const changed = packages.filter(row => !row.reused);
     status.textContent = packages.length ? `已核对 ${count(packages.length)} 个超算交付包，更新 ${count(changed.length)} 份记录。` :
       errors.length ? "同步未完成。" : "目录下暂无可同步的超算交付包。";
+    if (differential.length) status.textContent += ` 多样本差异分析已同步 ${count(differential.length)} 份，可在差异分析页查看。`;
     if (errors.length) status.textContent += ` ${errors.map(row => `${row.folder} ${row.message}`).join("。")}`;
     if (packages.length) {
       state.workspaceData = null;
@@ -1080,15 +1084,18 @@ function renderAgent(run, content) {
 function renderSampleSelection() {
   const groups = new Map();
   const chosen = state.workspacePackage;
-  const cases = [...state.packageTargets];
+  const bySample = new Map(workflowSamples().filter(row => row.packageId).map(row => [row.sampleId, row]));
+  if (chosen && state.packageTargets.some(p => p.packageId === chosen.packageId && p.fromSupercomputer)) {
+    bySample.set(chosen.sampleId, {...chosen, fromSupercomputer: true});
+  }
+  const cases = [...bySample.values(), ...state.packageTargets.filter(row => !row.fromSupercomputer)];
   if (chosen && !cases.some(row => row.packageId === chosen.packageId && row.sampleId === chosen.sampleId)) cases.push(chosen);
   const occurrences = new Map(state.samples.map(item => [item.id, 1]));
   for (const {sampleId} of cases) occurrences.set(sampleId, (occurrences.get(sampleId) || 0) + 1);
   for (const {packageId, sampleId, fromSupercomputer} of cases) {
-    const group = fromSupercomputer ? "超算交付包" : `交付包 ${packageId}`;
+    const group = fromSupercomputer ? "超算样本" : `交付包 ${packageId}`;
     const options = groups.get(group) || [];
-    const label = [sampleId, occurrences.get(sampleId) > 1 ? packageId : "", fromSupercomputer ? "超算交付包" : ""].filter(Boolean).join(" · ");
-    options.push(`<option value="${escape(packageId)}/${escape(sampleId)}">${escape(label)}</option>`);
+    options.push(`<option value="${escape(packageId)}/${escape(sampleId)}">${escape(sampleId)}</option>`);
     groups.set(group, options);
   }
   const local = state.samples.map(item => `<option value="${escape(item.id)}">${escape(item.label)}${occurrences.get(item.id) > 1 ? "（本地）" : ""}</option>`);
@@ -1530,7 +1537,7 @@ function renderSamples() {
       ${entries.map(row => `<option value="${sampleLibraryRoute(row.sampleId)}"
         ${row.sampleId === sampleId ? "selected" : ""}>${escape(entryName(row))}</option>`).join("")}
     </select></div>` : "";
-  const source = packageId ? (entry.fromSupercomputer || result?.source === "supercomputer" ? "超算交付包" : "本地历史交付") :
+  const source = packageId ? (entry.fromSupercomputer || result?.source === "supercomputer" ? "" : "本地历史交付") :
     entry.input ? "交付待补" : "";
   const verification = result?.experiment_verification;
   const verificationText = verification?.updated_at ? `已核对 ${verification.confirmed.length} 项 · ${stamp(verification.updated_at)} 保存` :
@@ -2358,9 +2365,10 @@ function renderRun() {
     content.dataset.runId = run.id;
     content.innerHTML = `<div class="run-topline"><h3>${escape(run.name)}</h3>
       <p>${plan.samples.map(row => escape(row.sample_id)).join(" 与 ")}${job ? " · Slurm " + escape(job) : ""}</p></div>
-      ${renderPhaseProgress("Agent 超算共同峰进度", done, 3, run.message,
+      ${renderPhaseProgress(plan.stage === "differential" ? "Agent 超算差异分析" : "Agent 超算共同峰进度", done, 3, run.message,
         activeRun(run) ? "phase-current" : run.status === "failed" ? "phase-failed" : "")}
-      ${summary ? `<p>${count(summary.consensus_peaks)} 个统一峰区间 · ${escape(summary.comparison_label)}</p>` : ""}
+      ${summary ? `<p>${count(summary.consensus_peaks)} 个统一峰区间 · ${escape(plan.comparison_label)}</p>` : ""}
+      ${summary && plan.stage === "differential" ? `<a class="button primary" href="#differential/${escape(run.id)}">查看差异峰与富集</a>` : ""}
       ${run.result_package ? `<a class="button primary" href="#${resultPackageRoute(run.result_package, run.sample_id)}">${plan.stage === "historical_comparison" ? "查看探索性比较" : "打开共同峰结果包"}</a>` : ""}
       ${reviewEvents(run, open ? ["review-events"] : [])}`;
     return;
@@ -3161,3 +3169,142 @@ window.addEventListener("hashchange", () => {
 });
 document.querySelectorAll("[data-icon]").forEach((node) => { node.innerHTML = icon(node.dataset.icon); });
 load();
+
+function differenceTitle(summary) {
+  return summary.synthetic ? "合成数据 · 流程验收" :
+    `${summary.target} · ${summary.groups[1]} 相对 ${summary.groups[0]}`;
+}
+
+function differentialResult(record) {
+  const s = record.summary;
+  const url = name => `/api/differential/${encodeURIComponent(record.run_id)}/${encodeURIComponent(name)}`;
+  const fdr = n => Number(n) === 0 ? "低于输出精度" : Number(n).toExponential(2);
+  const link = (name, title) => `<a href="${url(name)}" download>${title}</a>`;
+  const cards = s.groups.map((name, i) => {
+    const side = i ? "B" : "A";
+    const rows = s.preview[side];
+    const table = rows.length ? `<div class="table-wrap"><table aria-label="${escape(name)} 的差异峰示例">
+      <thead><tr><th>位置</th><th>邻近基因</th><th>log₂FC</th><th>FDR</th></tr></thead>
+      <tbody>${rows.map(r => `<tr><td>${escape(r.chrom)}:${r.start+1}–${r.end}</td><td>${escape(r.gene)}</td><td>${r.log2FC.toFixed(2)}</td><td>${fdr(r.fdr)}</td></tr>`).join("")}</tbody></table></div>` : "";
+    const analyses = [["motif","已知 Motif"],["go","GO 生物过程"]].map(([kind,title]) => {
+      const stats = s.enrichment[kind+"_"+side];
+      const explanation = stats.tested ? `检验 ${count(stats.tested)} 项，${count(stats.significant)} 项通过 FDR < 0.05。` : escape(stats.status);
+      return `<h4>${title}</h4><p>${explanation} ${link(kind+"_"+side+".tsv","完整表")}</p>
+        ${stats.top.length ? `<ul>${stats.top.map(x=>`<li>${escape(x.label)} · FDR ${fdr(x.fdr)}</li>`).join("")}</ul>` : ""}`;
+    }).join("");
+    return `<section class="difference-card"><h3>${escape(name)} 信号较高</h3><p><strong>${count(s.sides[side])}</strong> 个显著峰</p>${table}${analyses}</section>`;
+  }).join("");
+  return `<a class="text-button" href="#differential">← 返回分组与记录</a>
+    <h2>${escape(differenceTitle(s))}</h2>
+    <p class="difference-note">${s.synthetic ? "这份记录使用 4 个模拟样本，供检查流程。正式样本等确认分组后提交。" : "设计已确认，结果待生信同学判读。"} Slurm ${escape(s.job_id)}。</p>
+    <p>${record.samples.length} 份样本，共 ${count(s.consensus_peaks)} 个统一峰区间，${count(s.sides.untested)} 个无可用 FDR。log₂FC 按 ${escape(s.groups[1])} 相对 ${escape(s.groups[0])} 计算。每侧列出 FDR 最低的峰。</p>
+    ${s.synthetic ? `<p>预设两侧各 60 个变化区域，分别找回 ${s.recovered.A} 和 ${s.recovered.B} 个。</p>` : ""}
+    <div class="difference-cards">${cards}</div>
+    <div class="library-files">${link("design.tsv","分组与独立编号")}${link("counts.tsv","原始计数矩阵")}${link("diff_peaks.tsv","差异峰全表")}${s.schema === 2 ? link("significant_peaks.tsv","显著差异峰") : ""}${link("peak_genes.tsv","峰位置与邻近基因")}</div>
+    <details class="log-preview"><summary>分析口径和全部文件</summary>
+    <p>DESeq2 设计 ${escape(s.formula)}。HOMER 使用峰中心 200 bp，背景为有 FDR 且未达显著的区域。GO 采用有 FDR 区域的邻近基因作为候选背景，与词库取交集。</p>
+    ${s.publication ? `<p>已归档 delivery/${escape(s.publication.archive)}<br>SHA-256 ${escape(s.publication.sha256)}</p>` : ""}
+    <ul>${record.files.map(n=>`<li>${link(n,escape(n))}</li>`).join("")}</ul></details>`;
+}
+
+function differentialForm(data) {
+  const targets = [...new Set(data.samples.map(s => s.target))].sort();
+  const choices = targets.map(t => `<option value="${escape(t)}" ${t==="H3K4me1" ? "selected" : ""}>${escape(t)}</option>`).join("");
+  const recordLink = rec => `<li><a href="#differential/${rec.run_id}">${escape(differenceTitle(rec.summary))} · Slurm ${escape(rec.summary.job_id)}</a></li>`;
+  const records = data.results.filter(r => !r.summary.synthetic).map(recordLink).join("");
+  const demos = data.results.filter(r => r.summary.synthetic);
+  const runs = state.runs.filter(r => r.remote_comparison?.plan.stage === "differential" && activeRun(r));
+  return `${records || runs.length ? `<section class="library-section"><h2>分析记录</h2>
+    <ul>${runs.map(r=>`<li><a href="#history/${r.id}">${escape(r.name)} · 查看进度</a></li>`).join("")}${records}</ul></section>` : ""}
+    <section class="library-section"><h2>确认两组样本</h2>
+    <p>每组至少两份独立培养或取样的样本。请按实验记录填写原始编号。同一份文库的补测合并后计一份。</p>
+    ${targets.length ? `<form id="difference-form">
+      <div class="field"><label for="difference-target">靶点</label><select id="difference-target">${choices}</select></div>
+      <div id="difference-rows"></div>
+      <label class="difference-confirm"><input type="checkbox" name="confirm" required>我已核对所选样本的组别、独立来源、实验条件和批次，并确认使用统一窄峰口径。</label>
+      <p id="difference-tally" role="status"></p>
+      <button class="button primary" type="submit" disabled>确认并提交超算</button>
+    </form>` : '<p>先同步样本交付包或在团队配置中登记历史 BAM。</p>'}</section>
+    <section class="library-section"><h3>流程验收</h3><p>Agent 在超算生成 4 个模拟样本，检验计数、差异分析与富集。</p>
+    ${demos.length ? `<ul>${recordLink(demos[0])}</ul>` : ""}
+    ${demos.length > 1 ? `<details><summary>历史验收记录（${demos.length - 1}）</summary><ul>${demos.slice(1).map(recordLink).join("")}</ul></details>` : ""}
+    <button class="button secondary" id="difference-demo">运行合成验收</button></section>
+    <p id="difference-error" role="alert" class="inline-error"></p>`;
+}
+
+function bindDifferential(catalog) {
+  const form = $("#difference-form");
+  const labels = {group:"实验分组", biological_replicate:"独立来源编号", condition:"处理条件", batch:"批次", antibody:"抗体", protocol:"实验方案"};
+  const selected = () => [...form.querySelectorAll("fieldset")].filter(node => node.querySelector("select").value);
+  const update = event => {
+    if (event?.target !== form.elements.confirm) form.elements.confirm.checked=false;
+    const nodes=selected();
+    const n=nodes.filter(node=>node.querySelector("select").value==="A").length;
+    const enough = n>=2 && nodes.length-n>=2;
+    for (const node of form.querySelectorAll("fieldset")) {
+      const included = nodes.includes(node);
+      node.querySelector(".design-fields").hidden = !included;
+      node.querySelectorAll("input").forEach(input => input.disabled = !included);
+    }
+    $("#difference-tally").textContent=`A 组 ${n} 份 · B 组 ${nodes.length-n} 份` + (enough ? " · 将计算 B 相对 A 的变化" : " · 每组至少选两份");
+    form.querySelector("button").disabled=!enough || !form.elements.confirm.checked;
+  };
+  const draw = () => {
+    $("#difference-rows").innerHTML=catalog.filter(s => s.target === $("#difference-target").value).map(s => `
+      <fieldset data-sid="${escape(s.sample_id)}"><legend>${escape(s.sample_id)}</legend>
+       <div class="library-section-heading"><p>${escape(s.group)} · ${escape(s.condition)} · ${escape(s.protocol)}</p>
+        <select aria-label="${escape(s.sample_id)} 的比较组"><option value="">不纳入</option><option value="A">A 组</option><option value="B">B 组</option></select></div>
+       <div class="design-fields" hidden>${Object.entries(labels).map(([k,title]) => `<label>${title}<input required data-key="${k}" maxlength="160" value="${escape(s[k])}"></label>`).join("")}</div>
+      </fieldset>`).join("");
+    update();
+  };
+  const submit = async (payload,button) => {
+    const message=$("#difference-error");
+    button.disabled=true;
+    message.textContent="";
+    try {
+      const run=await api("/api/differential",{method:"POST",body:JSON.stringify(payload)});
+      state.runs=[run,...state.runs.filter(item=>item.id!==run.id)];
+      go("history/"+run.id);
+      schedulePoll();
+    } catch(error) {
+      message.textContent=error.message;
+      message.scrollIntoView({block:"nearest"});
+      if (form) update();
+    } finally { if(button.id==="difference-demo") button.disabled=false; }
+  };
+  $("#difference-demo").onclick=e=>submit({mode:"synthetic"},e.currentTarget);
+  if(!form) return;
+  draw();
+  $("#difference-target").onchange=draw;
+  form.oninput=update;
+  form.onsubmit=e=>{
+    e.preventDefault();
+    if(!form.elements.confirm.checked) return;
+    const samples=selected().map(node=>{
+      const {sample_id, revision}=catalog.find(s=>s.sample_id===node.dataset.sid);
+      const fields=Array.from(node.querySelectorAll("input"),el=>[el.dataset.key,el.value.trim()]);
+      return {sample_id,revision,side:node.querySelector("select").value,...Object.fromEntries(fields)};
+    });
+    submit({mode:"confirmed",confirmed:true,samples},form.querySelector("button"));
+  };
+}
+
+async function loadDifferential(runId) {
+  const node=$("#difference-content");
+  const request=Symbol();
+  state.differentialLoad=request;
+  node.textContent="正在读取分组与结果…";
+  try {
+    const data=await api("/api/differential");
+    if(request!==state.differentialLoad) return;
+    if(runId){
+      const record=data.results.find(r=>r.run_id===runId);
+      if(!record) throw new Error("当前连接下尚未登记此结果，请刷新同步。");
+      node.innerHTML=differentialResult(record);
+    } else if(data.configured) {
+      node.innerHTML=differentialForm(data);
+      bindDifferential(data.samples);
+    } else node.textContent="请按部署指南登记超算 R 环境和 GO 词库。";
+  } catch(error){ if(request===state.differentialLoad) node.textContent=error.message; }
+}
