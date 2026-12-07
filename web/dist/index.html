@@ -114,7 +114,9 @@
             <button class="text-button" id="cancel-first-pass" type="button">取消首算</button>
           </div>
           <form id="supercomputer-ssh-form" class="ssh-form" method="post" autocomplete="off">
-            <label for="supercomputer-ssh-config">SSH 配置</label>
+            <label for="supercomputer-ssh-user" id="supercomputer-ssh-user-label" hidden>你的超算用户名</label>
+            <input id="supercomputer-ssh-user" type="text" maxlength="120" autocomplete="username" spellcheck="false" hidden>
+            <label for="supercomputer-ssh-config" id="supercomputer-ssh-config-label">SSH 配置</label>
             <textarea id="supercomputer-ssh-config" rows="4" maxlength="2000" required spellcheck="false" autocapitalize="none">Host cuttag
     HostName
     User

@@ -682,7 +682,10 @@ function renderSshButtons() {
   start.hidden = pending || (connected && !edited);
   start.textContent = edited && config !== null ? "保存并连接" : "连接 SSH";
   start.disabled = field.disabled = busy || pending;
-  save.hidden = pending;
+  const user = $("#supercomputer-ssh-user");
+  user.disabled = busy || pending;
+  if (!user.hidden && !user.value.trim()) start.disabled = true;
+  save.hidden = pending || !user.hidden;
   save.disabled = busy || !edited;
   disconnect.hidden = pending || !connected;
   disconnect.disabled = busy;
@@ -692,7 +695,7 @@ function renderSshButtons() {
   $("#sync-supercomputer-results").disabled = !connected || edited || busy || pending || state.supercomputerSyncing;
 }
 
-function renderSupercomputerConnection({connection, login = {}, config, account, directories, directory_issue}) {
+function renderSupercomputerConnection({connection, login = {}, config, account, directories, directory_issue, team_login}) {
   const status = $("#supercomputer-connection"), response = $("#supercomputer-ssh-response");
   const field = $("#supercomputer-ssh-config");
   const previousPrompt = state.ssh.login.prompt?.id;
@@ -702,6 +705,10 @@ function renderSupercomputerConnection({connection, login = {}, config, account,
   if (config !== undefined) {
     if (field.value === (state.ssh.config ?? field.defaultValue)) field.value = config;
     state.ssh.config = config;
+    const user = $("#supercomputer-ssh-user");
+    user.hidden = $("#supercomputer-ssh-user-label").hidden = !team_login;
+    field.hidden = $("#supercomputer-ssh-config-label").hidden = !!team_login;
+    if (team_login) user.value = field.value.match(/^\s*User[ \t]+([^\s]*)/m)?.[1] || "";
   }
   status.classList.toggle("running", connected || sshPending());
   status.textContent = connected ? "超算已连接" : prompt ? "等待 SSH 验证" :
@@ -825,6 +832,11 @@ $("#supercomputer-ssh-form").addEventListener("submit", event => {
   event.preventDefault();
   if ($("#supercomputer-ssh-start").hidden || $("#supercomputer-ssh-start").disabled) return;
   postSupercomputerLogin("connect", {config: $("#supercomputer-ssh-config").value});
+});
+$("#supercomputer-ssh-user").addEventListener("input", event => {
+  const field = $("#supercomputer-ssh-config");
+  field.value = field.value.replace(/^([ \t]*User)[ \t]*.*$/m, (_, key) => key + " " + event.target.value.trim());
+  field.dispatchEvent(new Event("input"));
 });
 $("#supercomputer-ssh-config").addEventListener("input", () => {
   $("#supercomputer-ssh-feedback").textContent = "";

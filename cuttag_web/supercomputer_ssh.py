@@ -112,6 +112,10 @@ class SupercomputerSSH:
             endpoint = [self.settings[key] for key in ('hostname', 'user', 'port')]
             self.identity = hashlib.sha256(json.dumps(endpoint).encode()).hexdigest()[:16]
         self.socket = root / SOCKET if not self.settings else root / SOCKET.parent / f's{self.identity}'
+        self.native = os.name == 'nt'
+        self.session_key = (root, self.identity)
+        if self.native:
+            return
         if len(os.fsencode(self.socket)) > CONTROL_PATH_LIMIT or '%' in str(self.socket):
             fingerprint = hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
             directory = Path('/tmp').resolve() / f'cuttag-{os.getuid()}-{fingerprint}'
@@ -127,13 +131,23 @@ class SupercomputerSSH:
         return ['ssh', '-F', '/dev/null', *options, '-p', str(self.settings['port']),
                 '-l', self.settings['user'], self.settings['hostname']]
 
+    def connected(self):
+        return (self.native or self.socket.is_socket()) and self.control('check')
+
     def control(self, action):
+        if self.native:
+            from .native_ssh import control
+            return control(self.session_key, action)
         return subprocess.run(
             self.arguments(['-S', str(self.socket), '-O', action]),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
         ).returncode == 0
 
     def prepare_socket(self):
+        if self.native:
+            if not self.settings:
+                raise ValueError('请先填写自己的超算用户名。')
+            return
         if self.socket.parent.resolve() != self.socket.parent or self.socket.is_symlink():
             raise ValueError('SSH 会话目录路径越界')
         self.socket.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

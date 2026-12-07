@@ -8,7 +8,11 @@
 
 ## 1. 下载并启动
 
-macOS 或 Linux 上准备 Git、Python 3.9+、OpenSSH 和浏览器。Windows 可在 WSL2 中运行。超算工作流使用 Python 标准库启动，电脑端无需安装 Docker 或生信工具。
+**Windows 10 / 11（64 位 Intel 或 AMD）**　拿到团队的 Windows 工作台 ZIP，右键选「全部解压」，在解压后的文件夹双击「启动工作台.cmd」。浏览器会自动打开。点「接入设置 → 超算连接」，填自己的用户名，按提示输入密码和验证码。看到「超算已连接」后点「刷新同步」。下次双击同一个文件。只核对分组可以直接打开「样本库 → 院内待补」。
+
+团队版已包含运行环境、超算地址和结果目录。公开版供试用及配置。[下载 Windows 公开版](https://github.com/yizego1-star/CUT-Tag-Agent/releases/tag/windows-portable-v1)
+
+**Mac 或 Linux**　准备 Git、Python 3.9+、OpenSSH 和浏览器，然后运行下方命令。
 
 ```bash
 git clone https://github.com/yizego1-star/CUT-Tag-Agent.git

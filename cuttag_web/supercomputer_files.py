@@ -106,6 +106,14 @@ class RemoteDirectory(SupercomputerSSH):
                                '-o', 'ProxyCommand=false', '-o', 'BatchMode=yes',
                                '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no']) + [enter + script]
 
+    def execute(self, script, *, timeout, data=None, stream=None):
+        command = self.command(script)
+        if self.native:
+            from .native_ssh import execute
+            return execute(self.session_key, command[-1], timeout=timeout, data=data, stream=stream)
+        return subprocess.run(command, input=data, stdout=subprocess.PIPE if stream is None else stream,
+                              stderr=subprocess.PIPE, timeout=timeout)
+
     def source_record(self):
         return {'directory': self.directory, 'folder': self.folder, 'ssh_identity': self.identity}
 
@@ -130,7 +138,7 @@ class RemoteDirectory(SupercomputerSSH):
     def read_only(self, script, *, timeout, error):
         try:
             with READ_SLOTS:
-                result = subprocess.run(self.command(script), capture_output=True, timeout=timeout)
+                result = self.execute(script, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SSHUnavailable('暂时无法读取超算，请检查 SSH 连接。') from exc
         if result.returncode == 255:

@@ -2,7 +2,9 @@ import argparse
 import copy
 import csv
 import errno
-import fcntl
+import os
+import webbrowser
+from .workspace_lock import lock_workspace
 import hashlib
 import json
 import re
@@ -322,10 +324,16 @@ class Workbench:
                 remote = SupercomputerSSH(self.root)
                 settings = remote.settings
                 checking = login['phase'] not in ('connecting', 'waiting', 'cancelling')
-                connected = checking and remote.socket.is_socket() and remote.control('check')
+                connected = checking and remote.connected()
                 connection = 'connected' if connected else 'disconnected'
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
                 pass
+            team = {}
+            if os.name == 'nt':
+                from .native_ssh import team_endpoint
+                team = team_endpoint(self.root)
+            if settings is None and team:
+                settings = {'host': SSH_HOST, 'hostname': team['hostname'], 'user': '', 'port': team['port']}
             if settings is None:
                 if self.supercomputer_ssh_defaults is None:
                     try:
@@ -343,7 +351,7 @@ class Workbench:
         except (OSError, ValueError) as exc:
             issue = str(exc)
         return {'connection': connection, 'login': login, 'config': text, 'account': settings.get('user', ''),
-                'directories': directories, 'directory_issue': issue}
+                'directories': directories, 'directory_issue': issue, 'team_login': bool(team)}
 
     def check_ssh_can_change(self):
         if self.supercomputer_sync.locked():
@@ -382,7 +390,7 @@ class Workbench:
                 raise ValueError('已有一次超算同步正在进行')
         try:
             remote = SupercomputerResults(self.root)
-            if not remote.socket.is_socket() or not remote.control('check'):
+            if not remote.connected():
                 raise ValueError('超算未连接。请先连接 SSH，再刷新同步。')
             return synchronize(self.root, remote)
         except (OSError, KeyError, TypeError, subprocess.SubprocessError):
@@ -2461,24 +2469,30 @@ def main():
     parser = argparse.ArgumentParser(description="本地 CUT&Tag 工作台")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--demo", action="store_true", help="打开随发布版提供的合成交付包")
+    parser.add_argument("--desktop", action="store_true", help="自动打开本机工作台")
     args = parser.parse_args()
     lock_path = PROJECT_ROOT / '.local/workbench.lock'
     lock_path.parent.mkdir(mode=0o700, exist_ok=True)
     # Acquire the workspace lock before restoring or interrupting any run.
     with lock_path.open('a+', encoding='ascii') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_workspace(lock)
         except BlockingIOError:
             lock.seek(0)
             port = lock.read(12).strip()
             location = f'请打开 http://127.0.0.1:{port}/#workspace。' if port.isdecimal() else ''
+            if args.desktop and port.isdecimal():
+                webbrowser.open(f'http://127.0.0.1:{port}/')
+                return
             parser.exit(1, '当前目录已有工作台在运行。' + location + '\n')
         try:
             server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
         except OSError as exc:
             if exc.errno != errno.EADDRINUSE:
                 raise
-            parser.exit(1, f"端口 {args.port} 已占用。请用 --port 指定空闲端口。\n")
+            if not args.desktop:
+                parser.exit(1, f"端口 {args.port} 已占用。请用 --port 指定空闲端口。\n")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), None)
         lock.seek(0)
         lock.truncate()
         lock.write(str(server.server_port))
@@ -2489,10 +2503,10 @@ def main():
                     install_demo_package(PROJECT_ROOT)
                 except (OSError, ValueError) as exc:
                     parser.exit(1, f'合成交付包无法安装。{exc}\n')
-            serve_workbench(server, args.demo)
+            serve_workbench(server, args.demo, desktop=args.desktop)
 
 
-def serve_workbench(server, demo):
+def serve_workbench(server, demo, desktop=False):
     state = Workbench(PROJECT_ROOT)
     server.RequestHandlerClass = handler_for(state, PROJECT_ROOT / "web" / "dist")
     print("CUT&Tag workbench", flush=True)
@@ -2500,6 +2514,8 @@ def serve_workbench(server, demo):
     print(f"Local: http://127.0.0.1:{server.server_port}{route}", flush=True)
     print("本地工具、模型测试与受限 Agent 闭环。模型状态见接入设置。Ctrl+C 停止。", flush=True)
     try:
+        if desktop:
+            webbrowser.open(f"http://127.0.0.1:{server.server_port}{route}")
         server.serve_forever()
     except KeyboardInterrupt:
         pass

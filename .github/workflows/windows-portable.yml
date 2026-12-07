@@ -1,0 +1,22 @@
+name: Windows portable workbench
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build portable zip
+        run: python tools/windows/build.py CUTTag-Windows-x64.zip
+      - name: Start in a fresh folder and verify native SSH
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP '生信 工作台'
+          Expand-Archive CUTTag-Windows-x64.zip $dir
+          & "$dir/runtime/python.exe" -B -X utf8 tools/windows/check_package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CUTTag-Windows-x64
+          path: CUTTag-Windows-x64.zip

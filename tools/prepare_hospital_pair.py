@@ -1,7 +1,6 @@
 """Build a local development case from the verified 261023 target and IgG BAMs."""
 import argparse
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -241,6 +240,7 @@ def prepare(scope):
     metadata = inventory()
     OUTPUT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (OUTPUT / '.lock').open('a') as lock:
+        import fcntl
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         write(OUTPUT / 'source-materials.json', metadata)
         if scope == 'inventory':

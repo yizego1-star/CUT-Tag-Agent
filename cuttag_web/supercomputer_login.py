@@ -85,7 +85,10 @@ class SupercomputerLogin:
             if self.worker:
                 raise ValueError('请完成或取消当前 SSH 登录，再保存配置。')
             try:
+                old = SupercomputerSSH(self.root)
                 save_ssh_settings(self.root, settings)
+                if old.native and old.settings != settings:
+                    old.control('exit')
             except OSError:
                 raise ValueError('本机 SSH 配置暂时无法保存。') from None
             self.phase, self.message = 'idle', ''
@@ -96,7 +99,7 @@ class SupercomputerLogin:
                 raise ValueError('请先取消当前 SSH 登录。')
             try:
                 remote = SupercomputerSSH(self.root)
-                if remote.socket.is_socket() and remote.control('check') and not remote.control('exit'):
+                if remote.connected() and not remote.control('exit'):
                     raise ValueError('SSH 会话暂时无法断开。')
             except (OSError, subprocess.SubprocessError):
                 raise ValueError('SSH 会话暂时无法断开。') from None
@@ -112,7 +115,7 @@ class SupercomputerLogin:
                 if command is not None:
                     validate_destination(command, remote.settings)
                 remote.prepare_socket()
-                if remote.socket.is_socket() and remote.control('check'):
+                if remote.connected():
                     self.phase, self.message = 'connected', ''
                     return self.status()
             except (OSError, KeyError, TypeError, subprocess.SubprocessError):
@@ -156,7 +159,7 @@ class SupercomputerLogin:
                 return None
             self.phase = 'waiting'
             self.prompt = {'id': secrets.token_hex(12), 'kind': kind}
-            while not self.stop.is_set() and self.answer is None and process.poll() is None:
+            while not self.stop.is_set() and self.answer is None and (process is None or process.poll() is None):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -214,14 +217,32 @@ class SupercomputerLogin:
         deadline = time.monotonic() + LOGIN_TIMEOUT
         phase, message = 'failed', 'SSH 登录未完成。请核对认证信息、网络或主机指纹。'
         try:
-            unsupported = self._authenticate(remote, deadline)
-            if not self.stop.is_set() and remote.socket.is_socket() and remote.control('check'):
+            if remote.native:
+                from . import native_ssh
+                def ask(prompt):
+                    kind = prompt_kind(prompt)
+                    if not kind:
+                        raise ValueError('超算要求额外的验证方式，请联系管理员。')
+                    answer = self._wait_for_answer(kind, None, deadline)
+                    if answer is None:
+                        raise ValueError('超算登录已结束，请重新连接。')
+                    return answer.decode('utf-8')
+                try:
+                    native_ssh.connect(self.root, remote.session_key, remote.settings, ask, self.stop, deadline)
+                except (EOFError, native_ssh.paramiko.SSHException):
+                    raise ValueError('超算验证未通过，请核对密码、验证码及网络后重新连接。') from None
+                unsupported = False
+            else:
+                unsupported = self._authenticate(remote, deadline)
+            if not self.stop.is_set() and remote.connected():
                 phase, message = 'connected', ''
             elif time.monotonic() >= deadline:
                 message = 'SSH 登录已超时，请重新连接。'
             elif unsupported:
                 message = '此 SSH 验证提示需在终端处理。'
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except ValueError as exc:
+            message = str(exc)
+        except (OSError, subprocess.SubprocessError):
             message = '本机 SSH 登录未完成，请重试或用终端查看连接。'
         finally:
             with self.condition:

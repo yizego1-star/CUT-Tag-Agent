@@ -172,10 +172,9 @@ class SlurmRerun:
         self.directory = f"{plan['slurm']['directory']}/{plan['run_id']}"
 
     def ssh(self, fragment, arguments, *, data=None, stream=None, timeout=35):
-        cmd = self.remote.command(shlex.join(['bash', '-c', fragment, 'cuttag-agent', *map(str, arguments)]))
+        script = shlex.join(['bash', '-c', fragment, 'cuttag-agent', *map(str, arguments)])
         try:
-            result = subprocess.run(cmd, input=data, stdout=subprocess.PIPE if stream is None else stream,
-                                    stderr=subprocess.PIPE, timeout=timeout)
+            result = self.remote.execute(script, data=data, stream=stream, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ConnectionUnavailable('等待超算连接恢复，将继续同一任务。') from exc
         if result.returncode == 255:
