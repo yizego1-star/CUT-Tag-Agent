@@ -18,7 +18,9 @@ if not exist "runtime\\python.exe" (
   pause
   exit /b 1
 )
-"runtime\\python.exe" -B -X utf8 app.py --desktop %*
+set "workbench_mode="
+if not exist ".local\\windows_server.json" if not exist ".local\\supercomputer_results.json" set "workbench_mode=--demo"
+"runtime\\python.exe" -B -X utf8 app.py --desktop %workbench_mode% %*
 set "workbench_status=%errorlevel%"
 if not "%workbench_status%"=="0" pause
 exit /b %workbench_status%
