@@ -755,6 +755,13 @@ class Workbench:
         if not case['summary']:
             raise ValueError(case['review_issue'])
         if not case['model_allowed']:
+            if case['source'] == 'supercomputer' and case['summary']['data_source'] == pair_review.DELIVERY_SCHEMA:
+                setup = self.model.status()
+                if not setup['team_model_name']:
+                    raise ValueError('请解压最新版组内配置包，在接入设置重新读取本机配置')
+                if not setup['model_key_configured']:
+                    raise ValueError('请在接入设置填写个人模型密钥并验证')
+                raise ValueError('请在接入设置核对团队模型和交付摘要授权')
             raise ValueError('当前配对结果可在本地核对，外部模型使用范围尚未登记')
         if parameter_trial and not case['remote_rerun_available']:
             raise ValueError('这份交付包缺少可核对的超算找峰输入、软件或提交配置')
@@ -2320,6 +2327,8 @@ def handler_for(workbench, static_root):
                 return self.send(403, {"error": "请在当前本机工作台页面操作 SSH 登录。"})
             if context and self.headers.get('Origin') != 'http://' + host:
                 return self.send(403, {'error': '请在本机工作台保存实验核对。'})
+            if path == '/api/model/configure' and self.headers.get('Origin') != 'http://' + host:
+                return self.send(403, {'error': '请在当前本机工作台填写模型密钥。'})
             if not self.headers.get("Content-Type", "").startswith("application/json"):
                 return self.send(415, {"error": "需要 JSON 请求"})
             try:
@@ -2416,6 +2425,10 @@ def handler_for(workbench, static_root):
                     if payload != {}:
                         raise ValueError("模型测试只接受固定的合成内容")
                     return self.send(200, workbench.model.test())
+                if path == '/api/model/configure':
+                    if not isinstance(payload, dict) or set(payload) != {'key'}:
+                        raise ValueError('请在接入设置填写个人模型密钥')
+                    return self.send(200, workbench.model.configure_team(payload['key']))
                 match = re.fullmatch(r"/api/runs/(run-[0-9a-f]{12})/cancel", path)
                 if match:
                     return self.send(200, workbench.cancel_run(match[1]))

@@ -3,6 +3,7 @@ import json
 import math
 import re
 import ssl
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,6 +13,7 @@ from pathlib import Path
 from .hospital_pair import TARGET as PAIR_TARGET
 from . import hospital_pair_review as pair_review
 from .qc_evidence import AUTH_GROUPS, SCHEMA, validate_groups
+from .sample_context import write_private
 
 
 def read_config(root):
@@ -304,6 +306,7 @@ class ModelClient:
     def __init__(self, root, timeout=60, opener=None):
         self.root = Path(root)
         self.timeout = timeout
+        self.config_lock = threading.Lock()
         self.opener = opener or urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
     @property
@@ -317,17 +320,20 @@ class ModelClient:
         except (OSError, ValueError):
             receipt = {}
         matches = receipt.get("model") == config.get("CUTTAG_LLM_MODEL") and receipt.get("base_url") == config.get("CUTTAG_LLM_BASE_URL")
+        team = self.team_defaults()
         return {"model_connected": bool(config.get("CUTTAG_LLM_API_KEY") and matches and receipt.get("ok")),
+                "team_model_name": team.get("CUTTAG_LLM_MODEL", ""), "team_model_url": team.get("CUTTAG_LLM_BASE_URL", ""),
+                "team_model_setup_available": self._can_configure_team(team, config), "delivery_scope_configured": self.delivery_review_allowed(config=config),
                 "model_key_configured": bool(config.get("CUTTAG_LLM_API_KEY")),
                 "model_name": config.get("CUTTAG_LLM_MODEL", "尚未配置"),
                 "model_requests_sent": bool(receipt.get("attempted")),
                 "model_last_test": {k: v for k, v in receipt.items() if k not in ("base_url",)},
                 "minimal_summary_allowed": config.get("CUTTAG_ALLOW_MINIMAL_SUMMARY") == "1"}
 
-    def decide(self, summary, on_request=None):
+    def decide(self, summary, on_request=None, *, config=None):
         validate_summary(summary)
         return self._request(summary, SYSTEM, lambda value: validate_decision(
-            value, summary["parameters"]["bin_size"], summary["reruns_left"]), on_request)
+            value, summary["parameters"]["bin_size"], summary["reruns_left"]), on_request, config=config)
 
     def review_track(self, summary, on_request=None):
         validate_summary(summary)
@@ -556,8 +562,45 @@ class ModelClient:
                 raise
             raise ModelReplyError("模型回复无法按约定解析，未执行建议") from None
 
-    def test(self):
-        config = read_config(self.root)
+    def team_defaults(self):
+        try:
+            scope = json.loads((self.root / '.local/delivered_qc_authorization.json').read_text())
+            url, model = scope['base_url'], scope['model']
+            if not all(isinstance(v, str) and v.strip() == v and v.isprintable() for v in (url, model)):
+                return {}
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:
+                return {}
+            defaults = dict(CUTTAG_LLM_BASE_URL=url, CUTTAG_LLM_MODEL=model, CUTTAG_ALLOW_MINIMAL_SUMMARY='1')
+            return defaults if self.delivery_review_allowed(config=defaults) else {}
+        except (OSError, KeyError, ValueError, TypeError):
+            return {}
+
+    def _can_configure_team(self, team, config):
+        return bool(team and not (self.root / '.env').is_symlink() and all(
+            not config.get(k) or config[k] == team[k] for k in ('CUTTAG_LLM_MODEL', 'CUTTAG_LLM_BASE_URL')))
+
+    def configure_team(self, key):
+        if (not isinstance(key, str) or not 1 <= len(key) <= 2048
+                or any(not 33 <= ord(c) <= 126 or c in ('"', "'") for c in key)):
+            raise ValueError('请填写有效的个人模型密钥')
+        with self.config_lock:
+            defaults = self.team_defaults()
+            if not self._can_configure_team(defaults, read_config(self.root)):
+                raise ValueError('请核对组内配置包与本机 .env 的模型设置')
+            config = {**defaults, 'CUTTAG_LLM_API_KEY': key}
+            receipt = self._probe(config)
+            if receipt['ok']:
+                env = self.root / '.env'
+                lines = env.read_text().splitlines() if env.exists() else []
+                lines = [line for line in lines if line.partition('=')[0].strip() not in config]
+                lines.extend(f'{k}={v}' for k, v in config.items())
+                self.receipt_path.unlink(missing_ok=True)
+                write_private(env, ('\n'.join(lines) + '\n').encode())
+                self._save_test(receipt)
+            return {k: v for k, v in receipt.items() if k != 'base_url'}
+
+    def _probe(self, config):
         receipt = {"attempted": False, "ok": False, "tested_at": datetime.now(timezone.utc).isoformat(),
                    "model": config.get("CUTTAG_LLM_MODEL", ""), "base_url": config.get("CUTTAG_LLM_BASE_URL", ""), "input_kind": "synthetic"}
         summary = {"data_source": "synthetic", "goal": {"kind": "engineering_resolution_test", "requested_bin_size": 50},
@@ -565,10 +608,17 @@ class ModelClient:
                    "execution": {"exit_code": 0, "output_valid": True},
                    "bam_counts": {"mapped_segments": 1000}, "bw_statistics": {"preview_mean": 2.0}}
         try:
-            answer = self.decide(summary, on_request=lambda: receipt.update(attempted=True))
+            answer = self.decide(summary, on_request=lambda: receipt.update(attempted=True), config=config)
             receipt.update(ok=True, decision=answer["decision"], usage=answer["usage"])
         except ModelError as exc:
             receipt["error"] = str(exc)
-        self.receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        self.receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
-        return {k: v for k, v in receipt.items() if k != "base_url"}
+        return receipt
+
+    def _save_test(self, receipt):
+        write_private(self.receipt_path, (json.dumps(receipt, ensure_ascii=False, indent=2) + '\n').encode())
+
+    def test(self):
+        with self.config_lock:
+            receipt = self._probe(read_config(self.root))
+            self._save_test(receipt)
+            return {k: v for k, v in receipt.items() if k != "base_url"}

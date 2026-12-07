@@ -53,6 +53,7 @@
                   <div class="field"><label for="task-name">任务名称</label><input id="task-name" maxlength="80" value="单样本分析 · Agent" required autocomplete="off"></div>
                 </details>
                 <p id="input-note" role="status"></p>
+                <a id="review-settings" href="#settings" hidden>去接入设置</a>
                 <p class="inline-error" id="form-error" role="alert"></p>
               </form>
               <div id="run-content" hidden></div>
@@ -173,6 +174,14 @@
               <div><dt>API Key</dt><dd id="settings-model-key">—</dd></div>
             </dl>
             <button class="button secondary" type="button" data-test-model disabled>测试模型</button>
+            <p id="team-model-guide" class="field-help"></p>
+            <form id="team-model-form" hidden>
+              <label for="team-model-key">个人模型 API Key</label>
+              <input id="team-model-key" type="password" autocomplete="off" spellcheck="false" maxlength="2048" required>
+              <button class="button primary" type="submit">验证并保存密钥</button>
+            </form>
+            <button class="text-button" type="button" id="refresh-model-config">重新读取本机配置</button>
+            <a id="model-back-to-review" href="#workspace" hidden>返回模型复核</a>
             <p id="model-test-result" role="status" hidden></p>
             <details>
               <summary>配置说明</summary>

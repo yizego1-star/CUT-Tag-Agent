@@ -67,6 +67,14 @@ class WorkbenchTest(unittest.TestCase):
         connection.close()
         return result
 
+    def test_team_model_setup_requires_current_page_and_valid_key(self):
+        origin = f'http://127.0.0.1:{self.server.server_port}'
+        api = '/api/model/configure'
+        self.assertEqual(self.request(api, {'key':'test'})[0], 403)
+        self.assertEqual(self.request(api, {'key':'test'}, 'https://example.invalid')[0], 403)
+        self.assertEqual(self.request(api, {'key':'bad\nkey'}, origin)[0], 400)
+        self.assertEqual(self.request(api, {'key':'test','url':'https://example.invalid'}, origin)[0], 400)
+
     def wait_finished(self, run_id):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:

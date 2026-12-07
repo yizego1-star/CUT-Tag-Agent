@@ -6,7 +6,9 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest.mock import Mock
 
+from cuttag_web import hospital_pair_review as pair
 from cuttag_web.agent import drive_agent
 from cuttag_web.model import ModelClient, ModelError, minimal_summary, validate_decision, validate_track_review
 
@@ -86,6 +88,39 @@ class ProtocolTest(unittest.TestCase):
             (root / ".env").write_text("CUTTAG_LLM_BASE_URL=https://example.invalid/v1\nCUTTAG_LLM_API_KEY=synthetic-secret\nCUTTAG_LLM_MODEL=synthetic\n")
             summary = minimal_summary(output(25)["result"], output(25)["bam_stats"], 0)
             with self.assertRaisesRegex(ModelError, "范围尚未确认"): ModelClient(root).decide(summary)
+
+    def test_team_key_requires_scope_and_successful_probe_before_saving(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def respond(request, **kwargs):
+                if request.get_header("Authorization") != "Bearer fixture-key":
+                    raise urllib.error.HTTPError(request.full_url, 401, "denied", {}, None)
+                return io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(decision())}}]}).encode())
+            client = ModelClient(root, opener=Mock(open=respond))
+            with self.assertRaisesRegex(ValueError, '配置包'):
+                client.configure_team("fixture-key")
+            scope_file = root / '.local/delivered_qc_authorization.json'
+            scope_file.parent.mkdir()
+            scope_file.write_text(json.dumps(dict(schema=pair.DELIVERY_SCHEMA, source='explicit_user_reply',
+                package_source='supercomputer', allowed=sorted(pair.DELIVERY_GROUPS),
+                base_url='https://example.invalid/v1', model='example')))
+            self.assertTrue(client.status()['team_model_setup_available'])
+            env = root / '.env'
+            self.assertFalse(client.configure_team('bad-key')['ok'])
+            self.assertFalse(env.exists())
+            env.write_text('OTHER_SETTING=preserve\n')
+            self.assertTrue(client.configure_team('fixture-key')['ok'])
+            self.assertTrue(client.status()['model_connected'])
+            self.assertTrue(client.delivery_review_allowed())
+            self.assertIn('OTHER_SETTING=preserve', env.read_text())
+            self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(client.configure_team('another-bad-key')['ok'])
+            self.assertIn('fixture-key', env.read_text())
+            self.assertNotIn('fixture-key', json.dumps(client.status()) + client.receipt_path.read_text())
+            env.write_text('CUTTAG_LLM_BASE_URL=https://another.invalid/v1\n')
+            self.assertFalse(client.status()['team_model_setup_available'])
+            with self.assertRaisesRegex(ValueError, '配置包'):
+                client.configure_team('fixture-key')
 
     def test_track_review_has_no_forced_target_and_can_decline_recalculation(self):
         with tempfile.TemporaryDirectory() as directory:

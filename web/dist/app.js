@@ -956,8 +956,12 @@ function renderStartButton(run = workspaceRun()) {
   const model = packageMode ? result?.model_allowed && connected : modelReady();
   let blocker = "";
   if (packageMode) {
-    blocker = result?.review_issue || (result && !result.model_allowed ? "该样本的模型复核权限待登记。" :
-      result && !connected ? "请在接入设置检查模型连接。" : "");
+    if (result?.review_issue) blocker = result.review_issue;
+    else if (result && !state.setup.model_key_configured) blocker = state.setup.team_model_setup_available ?
+      "请到接入设置填写自己的模型密钥并验证。" : "本机尚未配置模型。请在接入设置查看部署步骤。";
+    else if (result && !state.setup.minimal_summary_allowed) blocker = "本机尚未启用交付摘要复核，请检查团队模型设置。";
+    else if (result && !result.model_allowed) blocker = "请在接入设置核对这份交付所需的团队授权与模型配置。";
+    else if (result && !connected) blocker = "请在接入设置点击「测试模型」，通过后即可复核。";
   } else if (sample?.pair && !model) {
     blocker = modelAuthorized() ? "请在接入设置检查模型连接。" : "该样本的模型复核权限待登记。";
   } else if (((review && modelAuthorized()) || preset) && !model) {
@@ -982,6 +986,7 @@ function renderStartButton(run = workspaceRun()) {
     (hasRerun ? "复核首包" : hasReview ? "再次复核" : "启动模型复核") : "整理本地质控证据") :
     preset ? "运行预设" : model ? "开始分析并复核" : "开始分析";
   note.textContent = blocker || (busy && !runningHere ? "工作台有任务正在运行。" : "");
+  $("#review-settings").hidden = !(packageMode && result?.summary && !result.review_issue && blocker);
 }
 
 function modelAuthorized(sample = currentSample()) {
@@ -2545,10 +2550,20 @@ function renderSettings() {
   const connection = $("#model-connection-status"), button = $("[data-test-model]"), result = $("#model-test-result");
   connection.textContent = setup.model_connected ? "最近一次合成测试通过" : setup.model_key_configured ? "待连接测试" : "待配置";
   connection.classList.toggle("running", !!setup.model_connected);
-  $("#settings-model-name").textContent = setup.model_name || "尚未配置";
+  $("#settings-model-name").textContent = setup.model_name === "尚未配置" && setup.team_model_name ? setup.team_model_name : setup.model_name || "尚未配置";
   $("#settings-model-key").textContent = setup.model_key_configured ? "已配置" : "待配置";
   button.disabled = !setup.model_key_configured || !!state.testingModel;
   button.textContent = state.testingModel ? "正在测试…" : "测试模型";
+  const form = $("#team-model-form");
+  form.hidden = !setup.team_model_setup_available || (!!setup.model_connected && !!setup.delivery_scope_configured);
+  form.querySelector("button").disabled = $("#team-model-key").disabled = !!state.testingModel;
+  $("#team-model-guide").textContent = !form.hidden ? `团队模型 ${setup.team_model_name}（${setup.team_model_url}）。个人密钥验证通过后保存在本机。` :
+    !setup.team_model_name && !setup.delivery_scope_configured ? "使用团队超算交付复核时，将最新版组内配置包解压到项目目录，再点「重新读取本机配置」。" :
+    !setup.delivery_scope_configured ? "请核对本机 .env 中的模型地址、名称和摘要开关是否与组内配置一致。" : "";
+  const back = $("#model-back-to-review"), target = state.workspacePackage || state.packageTargets[0];
+  back.hidden = !(setup.model_connected && setup.delivery_scope_configured);
+  back.textContent = target ? "返回模型复核" : "去同步超算交付";
+  back.href = target ? "#"+workspaceRoute(target.sampleId,target.packageId) : "#result-packages";
   result.hidden = !state.modelTestMessage;
   result.textContent = state.modelTestMessage || "";
   $("#settings-pipeline").textContent = setup.pipeline_runtime?.ready ? "可生成 BAM、轨道、候选峰和质控报告" : "尚未就绪";
@@ -3028,17 +3043,41 @@ document.addEventListener("click", async (event) => {
     finally { renderRun(); renderHistory(); }
   }
   if (event.target.closest("[data-retry]")) load();
-  if (event.target.closest("[data-test-model]")) {
-    if (state.testingModel || !state.setup.model_key_configured) return;
-    state.testingModel = true; state.modelTestMessage = "正在请求模型，使用固定合成内容…"; renderSettings();
-    try {
-      const result = await api("/api/model/test", { method: "POST", body: "{}" });
-      state.modelTestMessage = result.ok ? "合成测试通过，建议格式有效。" : result.error || "测试未通过";
-      state.setup = await api("/api/health");
-      renderMode();
-    } catch (error) { state.modelTestMessage = error.message; }
-    finally { state.testingModel = false; renderSettings(); }
-  }
+  if (event.target.closest("[data-test-model]")) testModel();
+});
+
+async function refreshModelSetup() {
+  const [setup, samples] = await Promise.all([api("/api/health"), api("/api/samples")]);
+  state.setup = setup;
+  state.samples = samples.samples;
+  const path = workspacePackagePath();
+  if (path) await loadWorkspacePackage(path);
+  renderMode(); renderSettings();
+}
+
+async function testModel(key) {
+  if (state.testingModel) return;
+  state.testingModel = true;
+  state.modelTestMessage = "正在用合成内容测试模型连接…";
+  renderSettings();
+  try {
+    const response = await api(key ? "/api/model/configure" : "/api/model/test", {
+      method:"POST", body:JSON.stringify(key ? {key} : {})
+    });
+    state.modelTestMessage = response.ok ? "合成测试通过，建议格式有效。" : response.error || "测试未通过，请核对密钥后重试。";
+    await refreshModelSetup();
+  } catch (error) { state.modelTestMessage = error.message; }
+  finally { state.testingModel = false; renderSettings(); }
+}
+
+$("#team-model-form").onsubmit = event => {
+  event.preventDefault();
+  const input = $("#team-model-key"), key = input.value;
+  input.value = "";
+  if (key) testModel(key);
+};
+$("#refresh-model-config").onclick = () => refreshModelSetup().catch(error => {
+  state.modelTestMessage=error.message; renderSettings();
 });
 
 $("#result-package-content").addEventListener("change", event => {
