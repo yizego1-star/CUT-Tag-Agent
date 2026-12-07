@@ -1,6 +1,5 @@
 """Exercise the extracted portable app against a loopback SSH test server."""
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -68,7 +67,10 @@ def main():
 
         def serve():
             while True:
-                conn, _ = listener.accept()
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
                 def handle(conn):
                     with paramiko.Transport(conn) as transport:
                         transport.add_server_key(key)
@@ -106,7 +108,9 @@ def main():
             until(lambda: api(base)['connection'] == 'connected')
             sync = api(base + '/sync', {})
             assert not sync.get('errors'), sync
-            second = subprocess.run(['cmd.exe', '/d', '/c', '启动工作台.cmd'], cwd=root, timeout=20)
+            second = subprocess.run(['cmd.exe', '/d', '/c', '启动工作台.cmd'], cwd=root, timeout=20,
+                                    capture_output=True, stdin=subprocess.DEVNULL)
+            assert b'Traceback' not in second.stderr, second.stderr
             assert second.returncode == 0 and (local / 'workbench.lock').read_text().strip() == port
             api(ssh + 'disconnect', {})
             assert api(base)['connection'] == 'disconnected'

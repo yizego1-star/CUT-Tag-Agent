@@ -334,6 +334,8 @@ class Workbench:
                 team = team_endpoint(self.root)
             if settings is None and team:
                 settings = {'host': SSH_HOST, 'hostname': team['hostname'], 'user': '', 'port': team['port']}
+            if settings is None and os.name == 'nt':
+                settings = {}
             if settings is None:
                 if self.supercomputer_ssh_defaults is None:
                     try:
@@ -367,7 +369,7 @@ class Workbench:
                 current = read_ssh_settings(self.root)
             except (OSError, ValueError):
                 current = None
-            if connect and current is None:
+            if connect and current is None and os.name != 'nt':
                 try:
                     current = legacy_ssh_settings()
                 except (OSError, KeyError, ValueError, subprocess.SubprocessError):
@@ -2479,7 +2481,7 @@ def main():
             lock_workspace(lock)
         except BlockingIOError:
             lock.seek(0)
-            port = lock.read(12).strip()
+            port = os.read(lock.fileno(), 12).decode('ascii').strip()
             location = f'请打开 http://127.0.0.1:{port}/#workspace。' if port.isdecimal() else ''
             if args.desktop and port.isdecimal():
                 webbrowser.open(f'http://127.0.0.1:{port}/')

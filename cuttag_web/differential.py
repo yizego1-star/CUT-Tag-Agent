@@ -6,7 +6,7 @@ import json
 import re
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from tools.differential_design import digest, validate
 from . import public_study
@@ -64,7 +64,7 @@ def inventory(root, read_experiment):
     catalog = {}
     for sample in config(root).get('samples', []):
         sid = sample['sample_id']
-        path = Path(configured_path(sample['history']))
+        path = PurePosixPath(configured_path(sample['history']))
         if (
             not path.is_absolute()
             or path.name != sid
@@ -134,7 +134,7 @@ def confirmed_samples(root, entries, read_experiment):
 def plan(root, payload, read_experiment):
     settings = config(root)
     rscript = configured_path(settings.get('rscript'))
-    if not Path(rscript).is_absolute() or Path(rscript).name != 'Rscript':
+    if not PurePosixPath(rscript).is_absolute() or PurePosixPath(rscript).name != 'Rscript':
         raise ValueError('请配置含 DESeq2 和 clusterProfiler 的超算 Rscript')
     synthetic = payload.get('mode') == 'synthetic'
     extra = {}
@@ -323,7 +323,7 @@ class Job(SlurmRerun):
             raw = self.in_job(
                 'OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 exec "../../$3/software/envs/analysis/bin/python" -IB - "$4"',
                 job_id,
-                Path(self.plan['slurm']['project']).name,
+                PurePosixPath(self.plan['slurm']['project']).name,
                 self.plan['slurm']['source'],
                 data=checker,
                 timeout=120,

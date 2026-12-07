@@ -16,6 +16,9 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP '生信 工作台'
           Expand-Archive CUTTag-Windows-x64.zip $dir
           & "$dir/runtime/python.exe" -B -X utf8 tools/windows/check_package.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$dir/runtime/python.exe" -B -X utf8 -m unittest discover -s tests -p test_differential.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: CUTTag-Windows-x64

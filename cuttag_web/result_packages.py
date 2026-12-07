@@ -356,11 +356,11 @@ class ResultPackage:
         relative = Path(row['path'])
         where = value(row, 'path_base') or 'package'
         base = {'package': self.folder, 'project': self.root}.get(where)
-        if (base is None or not relative.parts or relative.is_absolute() or '..' in relative.parts
+        if (base is None or not relative.parts or relative.anchor or '..' in relative.parts
                 or (where == 'project' and relative.parts[0] not in ('data', 'outputs'))):
             raise ValueError(f'run_manifest.tsv 第 {row["_line"]} 行的文件路径越界')
         path = base / relative
-        if path.resolve() != path or any(part.startswith('.') for part in relative.parts):
+        if not path.is_relative_to(base) or path.resolve() != path or any(part.startswith('.') for part in relative.parts):
             raise ValueError(f'run_manifest.tsv 第 {row["_line"]} 行的文件路径越界')
         return path
 

@@ -19,7 +19,9 @@ if not exist "runtime\\python.exe" (
   exit /b 1
 )
 "runtime\\python.exe" -B -X utf8 app.py --desktop %*
-if errorlevel 1 pause
+set "workbench_status=%errorlevel%"
+if not "%workbench_status%"=="0" pause
+exit /b %workbench_status%
 """
 
 
