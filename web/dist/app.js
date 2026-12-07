@@ -71,9 +71,10 @@ function showView(route) {
   const library = /^samples(?:\/([A-Za-z0-9_.-]+)(?:\/([A-Za-z0-9_.-]+))?)?$/.exec(route);
   const validation = /^(validation|public-study)(?:\/(run-[0-9a-f]{12}))?$/.exec(route);
   const comparisons = route === "comparisons";
+  const gaps = route === "sample-gaps";
   const previousRunId = state.historyRunId;
   let view = difference ? "differential" : runId ? "history" : resultPackage ? "result-packages" : rerunResult ? "rerun-results" :
-    workspace ? "workspace" : library || comparisons || validation ? "samples" : route;
+    workspace ? "workspace" : library || comparisons || validation || gaps ? "samples" : route;
   if (!views[view] || (view === "rerun-results" && !rerunResult)) view = "workspace";
   document.querySelectorAll(".view").forEach((node) => { node.hidden = node.id !== "view-" + view; });
   document.querySelectorAll(".nav-item").forEach((node) => {
@@ -119,6 +120,8 @@ function showView(route) {
   if (runId && runId !== previousRunId) $("#history-back").focus();
   $("#samples-content").hidden = !library;
   $("#comparison-panel").hidden = !comparisons;
+  $("#gaps-panel").hidden = !gaps;
+  if (gaps) renderGaps();
   $("#validation-panel").hidden = !validation;
   for (const tab of document.querySelectorAll("#view-samples .library-views a")) {
     if (route.split("/")[0] === tab.hash.slice(1)) tab.setAttribute("aria-current","page");
@@ -257,6 +260,7 @@ async function loadPackageTargets() {
     const catalog = await api("/api/library");
     if (request !== state.libraryRequest) return state.packageTargets;
     state.catalog = catalog;
+    if (!$("#gaps-panel").hidden) renderGaps();
     $("#library-error").hidden = !catalog.errors.length;
     $("#library-error").textContent = catalog.errors.join("。");
     return catalog.originals;
@@ -272,6 +276,57 @@ async function loadPackageTargets() {
 const historical = (items, render) => items.length > 1 ?
   `<details class="library-versions"><summary>历史版本（${items.length-1}）</summary>${items.slice(1).map(render).join("")}</details>` : "";
 const suggestionFor = ids => state.catalog.suggestions.find(s=>ids.every(id=>s.sample_ids.includes(id)));
+
+function renderGaps() {
+  const {samples, suggestions, pairs} = state.catalog;
+  const expanded = $("#gap-other")?.open;
+  const byId = new Map(samples.map(row => [row.sampleId, row]));
+  const checked = row => row?.verification?.confirmed?.includes("biological_replicates");
+  $("#gap-export").hidden = !samples.some(checked);
+  const sampleRow = sid => {
+    const row = byId.get(sid);
+    if (!row) return `<li>${escape(sid)} · 待登记</li>`;
+    const pack = row.verification_package;
+    const fields = row.verification?.values || {};
+    const source = pack ? "已有原始交付" : row.history_registered ? "已登记历史 BAM" : row.originals.length ? "交付批次与登记不符，请核对" : "待同步交付";
+    return `<li><a href="#${sampleLibraryRoute(sid)}">${escape(sid)}</a> · ${source}
+      <div>${checked(row) ? "✓ 已核对" : "☐ 待核对"} · 分组 ${escape(fields.group || "待填")} · 独立来源 ${escape(fields.biological_replicate || "待填")}</div>
+      ${sampleContextButton(sid,pack)}</li>`;
+  };
+  const tasks = suggestions.map(task => {
+    const ids = task.sample_ids;
+    const pair = pairs.find(([v]) => v.ids.length === ids.length && v.ids.every(id => ids.includes(id)));
+    const original = byId.get(ids[0])?.verification_package;
+    return `<section class="library-section"><h3>${escape(task.title)}</h3><p>${escape(task.note)}</p>
+      <ul class="gap-samples">${ids.map(sampleRow).join("")}</ul>
+      <div class="library-files">${pair ? `<a href="${comparisonLink(pair[0])}">查看已有双样本比较</a>` : ""}
+      ${ids.length === 2 && original && byId.get(ids[1])?.verification_package ? `<a href="#${resultPackageRoute(original,ids[0])}">去原始交付选择共同峰计算</a>` : ""}</div></section>`;
+  });
+  const listed = new Set(suggestions.flatMap(task => task.sample_ids));
+  const other = samples.filter(row => !listed.has(row.sampleId) && row.role !== "igg");
+  if (other.length) tasks.push(`<details class="library-section" id="gap-other"><summary>其他可核对的样本（${other.length}）</summary>
+    <ul class="gap-samples">${other.map(row => sampleRow(row.sampleId)).join("")}</ul></details>`);
+  $("#gap-tasks").innerHTML = tasks.join("") || "<p>尚未登记院内样本。可导入团队实验目录，或在下方登记真实样本。</p>";
+  if (expanded && $("#gap-other")) $("#gap-other").open = true;
+}
+
+$("#gap-new-sample").onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget, button = form.querySelector("button"), feedback = $("#gap-feedback");
+  button.disabled = true;
+  feedback.textContent = "";
+  try {
+    const saved = await api("/api/library/samples", {method:"POST",body:JSON.stringify(Object.fromEntries(new FormData(form)))});
+    form.reset();
+    feedback.textContent = `已登记 ${saved.sample_id}。可继续核对分组和独立来源。`;
+    state.packageTargets = await loadPackageTargets();
+    if (location.hash === "#sample-gaps") {
+      if ($("#gap-other")) $("#gap-other").open = true;
+      await openSampleContext("/api/sample-context/"+encodeURIComponent(saved.sample_id));
+    }
+  } catch(error) { feedback.textContent = error.message; }
+  finally { button.disabled = false; }
+};
 const comparisonLink = v => `#${resultPackageRoute(v.packageId,v.ids[0])}`;
 const comparisonTitle = ids => suggestionFor(ids)?.title || ids.join(" 与 ");
 function renderComparisons() {
@@ -1747,6 +1802,7 @@ function updateContextCard(data) {
     if (path && cached?.path === path && cached.result) cached.result.experiment_verification = verification;
   }
   if (!$("#view-samples").hidden) renderSamples();
+  if (!$("#gaps-panel").hidden) renderGaps();
 }
 
 async function openSampleContext(path) {
@@ -3315,8 +3371,10 @@ function differentialForm(data) {
     ${targets.length ? `<form id="difference-form">
       <div class="field"><label for="difference-target">靶点</label><select id="difference-target">${choices}</select></div>
       <div id="difference-rows"></div>
-      <label class="difference-confirm"><input type="checkbox" name="confirm" required>我已核对所选样本的组别、独立来源、实验条件和批次，并确认使用统一窄峰口径。</label>
       <p id="difference-tally" role="status"></p>
+      <button class="button secondary" id="difference-check" type="button">只检查分组</button>
+      <p id="difference-check-result" role="status"></p>
+      <label class="difference-confirm"><input type="checkbox" name="confirm" required>我已核对所选样本的组别、独立来源、实验条件和批次，并确认使用统一窄峰口径。</label>
       <button class="button primary" type="submit" disabled>确认并提交超算</button>
     </form>` : '<p>先同步样本交付包或在团队配置中登记历史 BAM。</p>'}</section>
     <div class="library-files"><a href="#public-study">查看公开验收</a><a href="#validation">查看模拟验收</a></div><p class="difference-error inline-error" role="alert"></p>`;
@@ -3352,18 +3410,32 @@ function bindDifferential(catalog,node) {
   const form = node.querySelector("#difference-form");
   const labels = {group:"实验分组", biological_replicate:"独立来源编号", condition:"处理条件", batch:"批次", antibody:"抗体", protocol:"实验方案"};
   const selected = () => [...form.querySelectorAll("fieldset")].filter(node => node.querySelector("select").value);
+  let checkVersion = 0;
   const update = event => {
-    if (event?.target !== form.elements.confirm) form.elements.confirm.checked=false;
+    if (event?.target !== form.elements.confirm) {
+      form.elements.confirm.checked=false;
+      checkVersion++;
+      $("#difference-check-result").textContent="";
+    }
     const nodes=selected();
-    const n=nodes.filter(node=>node.querySelector("select").value==="A").length;
-    const enough = n>=2 && nodes.length-n>=2;
+    const sources={A:new Set(), B:new Set()};
+    for (const row of nodes) {
+      const id = row.querySelector('[data-key="biological_replicate"]').value.trim().toLowerCase();
+      if (id) sources[row.querySelector("select").value].add(id);
+    }
+    const duplicate = [...sources.A].some(id=>sources.B.has(id));
+    const enough = sources.A.size>=2 && sources.B.size>=2 && !duplicate &&
+      sources.A.size+sources.B.size===nodes.length;
     for (const node of form.querySelectorAll("fieldset")) {
       const included = nodes.includes(node);
       node.querySelector(".design-fields").hidden = !included;
       node.querySelectorAll("input").forEach(input => input.disabled = !included);
     }
-    $("#difference-tally").textContent=`A 组 ${n} 份 · B 组 ${nodes.length-n} 份` + (enough ? " · 将计算 B 相对 A 的变化" : " · 每组至少选两份");
-    form.querySelector("button").disabled=!enough || !form.elements.confirm.checked;
+    $("#difference-tally").textContent=["A","B"].map(side=>{
+      const n=sources[side].size;
+      return `${side} 组已填 ${n} 个不同来源` + (n<2 ? `，至少还差 ${2-n} 个` : "");
+    }).join(" · ") + (duplicate ? " · 两组使用了相同来源" : "");
+    form.querySelector('button[type="submit"]').disabled=!enough || !form.elements.confirm.checked;
   };
   const draw = () => {
     $("#difference-rows").innerHTML=catalog.filter(s => s.target === $("#difference-target").value).map(s => `
@@ -3396,15 +3468,23 @@ function bindDifferential(catalog,node) {
   draw();
   $("#difference-target").onchange=draw;
   form.oninput=update;
-  form.onsubmit=e=>{
-    e.preventDefault();
-    if(!form.elements.confirm.checked) return;
-    const samples=selected().map(node=>{
+  const entries=()=>selected().map(node=>{
       const {sample_id, revision}=catalog.find(s=>s.sample_id===node.dataset.sid);
       const fields=Array.from(node.querySelectorAll("input"),el=>[el.dataset.key,el.value.trim()]);
       return {sample_id,revision,side:node.querySelector("select").value,...Object.fromEntries(fields)};
     });
-    submit({mode:"confirmed",confirmed:true,samples},form.querySelector("button"));
+  $("#difference-check").onclick=async()=>{
+    const result=node.querySelector("#difference-check-result"), version=++checkVersion;
+    result.textContent="正在检查…";
+    try {
+      await api("/api/differential/check",{method:"POST",body:JSON.stringify({samples:entries()})});
+      if (version===checkVersion) result.textContent="✓ 分组检查通过。核对实验记录后，可确认并提交超算。";
+    } catch(error) { if (version===checkVersion) result.textContent=error.message; }
+  };
+  form.onsubmit=e=>{
+    e.preventDefault();
+    if(!form.elements.confirm.checked) return;
+    submit({mode:"confirmed",confirmed:true,samples:entries()},form.querySelector('button[type="submit"]'));
   };
 }
 

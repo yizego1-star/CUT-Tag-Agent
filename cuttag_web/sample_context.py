@@ -155,6 +155,8 @@ class SampleContext:
                 raise ValueError('最多保留 4 张图像，总大小最多 8 MB')
         else:
             values, confirmed, images = checked_context(changes), current['confirmed'], current['images']
+            if any(values.get(k) != current['values'].get(k) for k in ('group', 'biological_replicate', 'condition', 'cell_type')):
+                confirmed = [key for key in confirmed if key != 'biological_replicates']
 
         record = {'values': values, 'confirmed': confirmed, 'images': images,
                   'updated_at': datetime.now(timezone.utc).isoformat()}

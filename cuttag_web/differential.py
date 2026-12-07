@@ -84,13 +84,15 @@ def inventory(root, read_experiment):
         sid = item['sample']['sample_id']
         if sid in standard:
             continue
-        standard.add(sid)
+        if sid in catalog and catalog[sid]['batch'] != item['batch']:
+            continue
         context = read_experiment(package, sid)
         raw = package.pair(sid)['target']
         if sid not in catalog:
             if item['reference'] != 'hg38_noalt' or item['peak_settings'][1:3] != ('narrow', 0.05):
                 continue
             catalog[sid] = {**item['sample'], 'target': item['target'], **{k: raw.get(k, '') for k in FIELDS}}
+        standard.add(sid)
         record = catalog[sid]
         for k in (*FIELDS, 'target'):
             if context.get(k):
@@ -105,6 +107,28 @@ def inventory(root, read_experiment):
 
 def sample_view(record):
     return {**{k: record.get(k, '') for k in ('sample_id', 'target', *FIELDS)}, 'revision': digest(record)}
+
+
+def confirmed_samples(root, entries, read_experiment):
+    if not isinstance(entries, list):
+        raise ValueError('请从登记样本中选择两组')
+    catalog = inventory(root, read_experiment)
+    samples = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) - {'sample_id', 'revision', 'side', *FIELDS}:
+            raise ValueError('请从登记样本中选择分组')
+        sid = entry.get('sample_id')
+        record = catalog.get(sid) if isinstance(sid, str) else None
+        if not record or entry.get('revision') != digest(record):
+            raise ValueError('样本登记信息已变化，请刷新并重新确认')
+        samples.append({
+            **record,
+            'registered_design': sample_view(record),
+            **{k: entry.get(k) for k in FIELDS},
+            'side': entry.get('side'),
+            'confirmed': 'yes',
+        })
+    return samples
 
 
 def plan(root, payload, read_experiment):
@@ -142,21 +166,7 @@ def plan(root, payload, read_experiment):
         and set(payload) == {'mode', 'confirmed', 'samples'}
         and isinstance(payload['samples'], list)
     ):
-        catalog = inventory(root, read_experiment)
-        samples = []
-        for entry in payload['samples']:
-            if not isinstance(entry, dict) or set(entry) - {'sample_id', 'revision', 'side', *FIELDS}:
-                raise ValueError('请从登记样本中选择分组')
-            record = catalog.get(entry.get('sample_id'))
-            if not record or entry.get('revision') != digest(record):
-                raise ValueError('样本登记信息已变化，请刷新并重新确认')
-            samples.append({
-                **record,
-                'registered_design': sample_view(record),
-                **{k: entry.get(k) for k in FIELDS},
-                'side': entry.get('side'),
-                'confirmed': 'yes',
-            })
+        samples = confirmed_samples(root, payload['samples'], read_experiment)
     else:
         raise ValueError('请先确认分组与独立生物样本')
     formula = validate(samples)

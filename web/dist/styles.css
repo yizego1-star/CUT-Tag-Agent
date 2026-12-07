@@ -563,6 +563,11 @@ html:has(.result-viewer[open]) { overflow: hidden; }
 .pipeline-metrics { margin:16px 0 10px; }
 
 #difference-content { overflow-wrap: anywhere; }
+#gaps-panel { overflow-wrap: anywhere; }
+.gap-samples { padding: 0; list-style: none; }
+.gap-samples li { border-top: 1px solid var(--line); padding: 10px 0; }
+.gap-samples li div { margin: 4px 0 8px; }
+#gaps-panel summary { cursor: pointer; font-weight: 600; }
 #difference-content h2, #difference-content h4 { margin: 14px 0 6px; }
 #difference-content .library-files, #difference-content .log-preview { margin-top: 16px; }
 .difference-cards, .design-fields { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 14px; margin: 14px 0; }

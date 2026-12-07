@@ -69,6 +69,47 @@ class DifferentialTests(unittest.TestCase):
     def plan(self, request):
         return differential.plan(self.root, request, self.app.comparison_experiment)
 
+    def test_supplemented_sample_persists_without_becoming_a_computational_input(self):
+        path = self.root / '.local/experiment_catalog.json'
+        suggestion = dict(title='Candidate', sample_ids=['X1'], note='check source')
+        path.write_text(json.dumps(dict(id='team', samples={}, suggestions=[suggestion])))
+        row = dict(sample_id='New1', target='mark', batch='batch1')
+        sample_library.register_sample(self.app, row)
+        with self.assertRaisesRegex(ValueError, '已在样本库'):
+            sample_library.register_sample(self.app, {**row, 'sample_id': 'new1'})
+        app = Workbench(self.root)
+        library = sample_library.library(app)
+        self.assertEqual(library['suggestions'], [suggestion])
+        sample = next(r for r in library['samples'] if r['sampleId'] == 'New1')
+        self.assertFalse(sample['originals'] or sample['history_registered'] or sample['verification']['confirmed'])
+        self.assertNotIn('New1', [s['sample_id'] for s in app.differential_options()['samples']])
+        change = dict(values={'group': 'X', 'biological_replicate': '待确认'},
+                      confirmed=['biological_replicates'], revision=sample['verification']['revision'],
+                      keep_images=[], new_images=[])
+        with self.assertRaisesRegex(ValueError, '独立来源编号'):
+            app.sample_context('New1', changes=change)
+        change['values']['biological_replicate'] = 'culture-12'
+        app.sample_context('New1', changes=change)
+        self.assertEqual(sample_library.confirmations(app)[0]['biological_replicate'], 'culture-12')
+        cfg = json.loads((self.root / CONFIG).read_text())
+        cfg['differential']['samples'].append(dict(row, history='/team/input/New1', bam_bytes=24))
+        (self.root / CONFIG).write_text(json.dumps(cfg))
+        self.assertEqual(next(s for s in app.differential_options()['samples'] if s['sample_id']=='New1')['group'], 'X')
+        self.assertFalse(app.runs)
+
+    def test_preflight_uses_submission_design_checks_without_starting_a_job(self):
+        def check(entries):
+            return differential.validate(differential.confirmed_samples(self.root, entries, self.app.comparison_experiment))
+        entries = self.request['samples']
+        self.assertEqual(check(entries), self.plan(self.request)['formula'])
+        with self.assertRaisesRegex(ValueError, '至少'):
+            check(entries[:2])
+        repeated = copy.deepcopy(entries)
+        repeated[-1]['biological_replicate'] = repeated[0]['biological_replicate'].upper()
+        with self.assertRaisesRegex(ValueError, '重复'):
+            check(repeated)
+        self.assertFalse(self.app.runs)
+
     def test_library_verification_updates_history_design_and_invalidates_stale_form(self):
         sample = self.request['samples'][0]
         sid = sample['sample_id']

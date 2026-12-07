@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from . import differential, supercomputer_rerun as rerun
 from .result_packages import IDENTIFIER, ResultPackage, package_ids
+from .sample_context import write_private
 from .supercomputer_files import REMOTE_INDEX, read_index
 
 
@@ -26,6 +27,28 @@ def catalog(root):
 
 def paired(package):
     return len(package.targets()) == 2 and any(k[1] == 'counts' for k in package.manifest)
+
+
+def register_sample(app, payload):
+    if not isinstance(payload, dict) or set(payload) != {'sample_id', 'batch', 'target'}:
+        raise ValueError('请填写实际测序名、批次和靶点')
+    if not all(isinstance(v, str) and v.strip() and len(v.strip()) <= 120
+               and all(c.isprintable() for c in v.strip()) for v in payload.values()):
+        raise ValueError('测序名、批次和靶点不能为空，且每项最多 120 个字符')
+    sid, batch, target = (payload[k].strip() for k in ('sample_id', 'batch', 'target'))
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,90}', sid):
+        raise ValueError('测序名最多 91 位，可用英文字母、数字、点、短横线和下划线')
+    with app.lock:
+        sheet = catalog(app.root) or {'id': 'workbench', 'samples': {}}
+        if any(r['sampleId'].casefold() == sid.casefold() for r in library(app)['samples']):
+            raise ValueError('该测序名已在样本库，请打开原记录核对')
+        sheet['samples'][sid] = dict(batch=batch, target=target, supplemental=True)
+        data = json.dumps(sheet, ensure_ascii=False, indent=2).encode()
+        path = app.root / '.local/experiment_catalog.json'
+        if path.resolve() != path or len(data) > 2 * 1024 * 1024:
+            raise ValueError('实验目录路径或大小无效')
+        write_private(path, data)
+    return {'sample_id': sid}
 
 
 def confirmations(app):
@@ -51,7 +74,8 @@ def confirmations(app):
 def library(app):
     root = app.root
     sheet = catalog(root)
-    profiles = {s['sample_id']: s for s in differential.config(root).get('samples', [])}
+    histories = {s['sample_id']: s for s in differential.config(root).get('samples', [])}
+    profiles = dict(histories)
     profiles.update(sheet.get('samples', {}))
     samples = {}
     pairs = defaultdict(list)
@@ -65,6 +89,7 @@ def library(app):
                 sampleId=sid,
                 role=row.get('role', 'target'),
                 profile={k: v for k, v in row.items() if k not in ('history', 'bam_bytes')},
+                history_registered=sid in histories and histories[sid].get('batch') == row.get('batch'),
                 originals=[],
                 controls=[],
                 reruns=[],
@@ -106,6 +131,7 @@ def library(app):
             version = dict(
                 packageId=p.id,
                 sampleId=sid,
+                batch=p.pair(sid)['target'].get('batch'),
                 controlId=t['control_id'],
                 reference=t['reference'],
                 fromSupercomputer=p.from_supercomputer,
@@ -118,7 +144,11 @@ def library(app):
                     control['role'] = 'igg'
                     control['controls'].append(version)
     for row in samples.values():
-        pid = row['originals'][0]['packageId'] if row['originals'] else None
+        original = next(iter(row['originals']), {})
+        if row['profile'].get('supplemental'):
+            original = next((v for v in row['originals'] if v['batch'] == row['profile']['batch']), {})
+        pid = original.get('packageId')
+        row['verification_package'] = pid
         if pid or row['sampleId'] in profiles:
             context = app.sample_context(row['sampleId'], pid)
             row['verification'] = {k: context[k] for k in ('confirmed', 'values', 'updated_at', 'revision')}

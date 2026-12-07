@@ -5,6 +5,23 @@ import json
 import re
 
 
+UNKNOWN_VALUES = {
+    'na',
+    'n/a',
+    'none',
+    'null',
+    'unknown',
+    'unconfirmed',
+    '待确认',
+    '未知',
+    '待核对',
+    '未确认',
+    '无',
+    '-',
+    '?',
+}
+
+
 def digest(samples):
     return hashlib.sha256(json.dumps(samples, sort_keys=True).encode()).hexdigest()
 
@@ -23,21 +40,6 @@ def validate(samples):
     )
     if not isinstance(samples, list) or len(samples) < 4:
         raise ValueError('每组至少需要两份独立生物样本')
-    unknown = {
-        'na',
-        'n/a',
-        'none',
-        'null',
-        'unknown',
-        'unconfirmed',
-        '待确认',
-        '未知',
-        '待核对',
-        '未确认',
-        '无',
-        '-',
-        '?',
-    }
     for s in samples:
         if s.get('confirmed') != 'yes':
             raise ValueError('请核对每份样品的原始来源与分组')
@@ -48,7 +50,7 @@ def validate(samples):
                 or not v.strip()
                 or v != v.strip()
                 or len(v) > 160
-                or v.casefold() in unknown
+                or v.casefold() in UNKNOWN_VALUES
                 or any(ord(c) < 32 for c in v)
             ):
                 raise ValueError('请填全样本分组、独立来源编号、处理、批次、抗体和方案')

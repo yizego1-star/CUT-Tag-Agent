@@ -34,6 +34,7 @@ from .pipeline import PipelineRunner, MIMES as PIPELINE_ARTIFACTS, STAGES as PIP
 from .qc_evidence import SCHEMA as QC_SCHEMA
 from .result_packages import IDENTIFIER as PACKAGE_IDENTIFIER, PACKAGE_HOME, ResultPackage, install_demo_package, package_ids, supercomputer_source, value
 from .sample_context import FIELDS as SAMPLE_CONTEXT_FIELDS, IMAGE_ID, MAX_CONTEXT_REQUEST, SampleContext, checked_context
+from tools.differential_design import UNKNOWN_VALUES
 from .supercomputer_files import (
     READ_BLOCK, RemoteFile, RemoteFileUnavailable, SSHUnavailable, delivery_directories, read_config,
 )
@@ -298,9 +299,9 @@ class Workbench:
             if value(sample, alias):
                 source.setdefault(key, value(sample, alias))
         with self.lock:
-            if sample.get('alias') and isinstance(changes, dict) and 'biological_replicates' in (changes.get('confirmed') or []):
+            if isinstance(changes, dict) and 'biological_replicates' in (changes.get('confirmed') or []):
                 fields = checked_context(changes.get('values'))
-                if not all(value(fields, k) for k in ('group', 'biological_replicate')):
+                if any(not value(fields, k) or fields[k].casefold() in UNKNOWN_VALUES for k in ('group', 'biological_replicate')):
                     raise ValueError('确认分组与独立重复前，请填写实验分组和独立来源编号。可取消勾选并保存草稿。')
             record = context.read() if changes is None else context.save(changes)
         review_path = f'/api/result-packages/{package.id}/{sample_id}/review' if package else None
@@ -503,7 +504,8 @@ class Workbench:
     def comparison_experiment(self, package, sample_id):
         context, sample = self.sample_context_source(sample_id, package)
         record = context.read()
-        source = {k: sample[k] for k in ('target', 'condition', 'antibody') if sample.get('alias') and k in sample}
+        source = {k: sample[k] for k in ('target', 'condition', 'antibody')
+                  if (sample.get('alias') or sample.get('supplemental')) and k in sample}
         return {**source, **record['values'], 'replicate_confirmed': 'biological_replicates' in record['confirmed']}
 
     def start_remote_comparison(self, package_id, sample_id, other_package):
@@ -2332,6 +2334,17 @@ def handler_for(workbench, static_root):
                     return self.send(200, workbench.sample_context(context[2], context[1], payload))
                 if path == "/api/runs":
                     return self.send(201, workbench.create_run(payload))
+                if path == '/api/library/samples':
+                    if self.headers.get('Origin') != 'http://' + host:
+                        return self.send(403, {'error': '请从本机工作台登记样本'})
+                    return self.send(201, sample_library.register_sample(workbench, payload))
+                if path == '/api/differential/check':
+                    if not isinstance(payload, dict) or set(payload) != {'samples'}:
+                        raise ValueError('请从登记样本中选择两组')
+                    with workbench.lock:
+                        design = differential.confirmed_samples(workbench.root, payload['samples'], workbench.comparison_experiment)
+                        formula = differential.validate(design)
+                    return self.send(200, {'formula': formula})
                 if isinstance(payload, dict) and path.startswith('/api/supercomputer-results/ssh/'):
                     login = workbench.supercomputer_login
                     action = path.removeprefix('/api/supercomputer-results/ssh/')

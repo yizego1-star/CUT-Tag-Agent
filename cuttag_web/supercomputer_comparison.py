@@ -268,7 +268,7 @@ def comparison_plan(package, sample_id, other_package, read_experiment):
         for source in sources
     ]
     same_group = all(first[k] and first[k] == second[k] for k in ('group', 'condition'))
-    distinct = first['replicate'] and second['replicate'] and first['replicate'] != second['replicate']
+    distinct = first['replicate'] and second['replicate'] and first['replicate'].casefold() != second['replicate'].casefold()
     if same_group and distinct and all(item['replicate_confirmed'] for item in sources):
         label = '已核对同组独立样本，评估重复一致性'
     plan = {

@@ -70,8 +70,24 @@
       </section>
       <section class="view" id="view-samples" aria-labelledby="samples-heading" hidden>
         <div class="page-heading"><h1 id="samples-heading">样本库</h1><button class="button secondary" type="button" data-go="result-packages">导入计算结果</button></div>
-        <nav class="library-views" aria-label="样本库分类"><a href="#samples">真实样本</a><a href="#comparisons">双样本比较</a><a href="#public-study">公开验收</a><a href="#validation">模拟验收</a></nav>
+        <nav class="library-views" aria-label="样本库分类"><a href="#samples">真实样本</a><a href="#sample-gaps">院内待补</a><a href="#comparisons">双样本比较</a><a href="#public-study">公开验收</a><a href="#validation">模拟验收</a></nav>
         <p id="library-error" class="inline-error" role="alert" hidden></p>
+        <section id="gaps-panel" hidden>
+          <div class="library-section"><h2>院内待补</h2>
+            <p>按实验记录核对分组和独立来源。每个来源填实际培养或取样编号，同一来源的补测沿用同一编号。</p>
+            <div class="library-files"><a href="#differential">检查分组或提交差异分析</a><a href="#result-packages">同步超算交付</a><a id="gap-export" href="/api/library/confirmations" download hidden>导出已核对分组</a></div>
+          </div>
+          <div id="gap-tasks"></div>
+          <details class="library-section"><summary>登记新增的真实样本</summary>
+            <p>已有测序名就用原记录。新登记的样本可先填实验信息，等超算交付同步后再参与计算。</p>
+            <form id="gap-new-sample"><div class="design-fields">
+              <label>测序样本名<input name="sample_id" maxlength="91" required></label>
+              <label>实验批次<input name="batch" maxlength="120" required></label>
+              <label>靶点<input name="target" maxlength="120" required></label>
+            </div><button class="button secondary" type="submit">登记样本</button></form>
+            <p id="gap-feedback" role="status"></p>
+          </details>
+        </section>
         <section id="comparison-panel" hidden><div id="comparison-list"></div><section class="library-section" id="history-contrasts" hidden aria-label="可提交的比较"></section></section>
         <section id="validation-panel" hidden></section>
         <div id="samples-content"><p class="muted">正在读取样本…</p></div>
