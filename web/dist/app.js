@@ -155,7 +155,6 @@ function showView(route) {
       $("#supercomputer-ssh-response").value = "";
     }
     $("#settings-import-packages").hidden = !inSettings;
-    $("#sync-supercomputer-results").hidden = $("#supercomputer-sync-status").hidden = inSettings;
     loadSupercomputerConnection();
   } else {
     clearTimeout(state.ssh.poll);
@@ -877,7 +876,7 @@ async function syncSupercomputerResults() {
       state.packageTargets = await loadPackageTargets();
       renderSampleSelection();
       if (!$("#view-samples").hidden) renderSamples();
-      if (route === location.hash) {
+      if (route === location.hash && route.startsWith("#result-packages")) {
         const current = route.split("/");
         const next = changed.find(row => row.sample_id === current[2] && state.packageTargets.some(s => s.packageId === row.package_id));
         if (next) go(resultPackageRoute(next.package_id, next.sample_id));
