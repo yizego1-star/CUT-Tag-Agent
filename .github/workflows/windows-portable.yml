@@ -38,6 +38,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$dir/runtime/python.exe" -B -X utf8 -m unittest discover -s tests -p test_supercomputer_rerun.py -k test_saved_note_and_image
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify portable file checksums
+        shell: pwsh
+        run: |
+          @'
+          import hashlib, zipfile
+          with zipfile.ZipFile("CUTTag-Windows-x64.zip") as bundle:
+              for name in sorted(bundle.namelist()):
+                  if not name.endswith("/") and (name.startswith(("runtime/", "cuttag_web/", "web/dist/", "tools/", "examples/")) or name in ("app.py", "启动工作台.cmd")):
+                      print("PARITY-SHA256", hashlib.sha256(bundle.read(name)).hexdigest(), name)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: CUTTag-Windows-x64
