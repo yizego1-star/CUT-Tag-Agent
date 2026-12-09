@@ -44,7 +44,7 @@ from .supercomputer_login import SupercomputerLogin
 from .supercomputer_results import SupercomputerResults, synchronize
 from .supercomputer_ssh import SSH_HOST, SupercomputerSSH, config_text, legacy_ssh_settings, parse_ssh_config, read_ssh_settings
 from . import supercomputer_comparison as remote_comparison
-from . import differential, public_study, sample_library
+from . import differential, first_pass_registration, public_study, sample_library
 from . import supercomputer_fastq as remote_fastq
 from . import supercomputer_rerun as cluster
 from .track_review import compare_evidence, make_qc_evidence, review_adaptive_pair, review_baseline, review_evidence
@@ -113,6 +113,7 @@ class Workbench:
         self.step_delay = step_delay
         self.lock = threading.RLock()
         self.supercomputer_sync = threading.Lock()
+        self.supercomputer_sync_state = {'phase': 'idle'}
         self.supercomputer_login = SupercomputerLogin(self.root)
         self.supercomputer_ssh_defaults = None
         self.runs = {}
@@ -301,14 +302,33 @@ class Workbench:
             if value(sample, alias):
                 source.setdefault(key, value(sample, alias))
         with self.lock:
+            settings, rows = ({}, [])
+            if not package:
+                try:
+                    settings, rows = remote_fastq.configured_samples(self.root)
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            row = next((r for r in rows if r['sample_id'] == sample_id), None)
+            selection = None
+            if isinstance(changes, dict) and 'peak_setting' in changes:
+                changes = dict(changes)
+                choice = changes.pop('peak_setting')
+                option = remote_fastq.peak_option(settings, row) if row else None
+                if (not option or not isinstance(choice, dict) or set(choice) != {'basis', 'mode'}
+                        or choice['basis'] != option['basis'] or choice['mode'] not in ('', 'narrow', 'broad')
+                        or 'revision' not in changes):
+                    raise ValueError('首算设置已变化或峰型无效，请重新打开样本核对。')
+                selection = choice if choice['mode'] else {}
             if isinstance(changes, dict) and 'biological_replicates' in (changes.get('confirmed') or []):
                 fields = checked_context(changes.get('values'))
                 if any(not value(fields, k) or fields[k].casefold() in UNKNOWN_VALUES for k in ('group', 'biological_replicate')):
                     raise ValueError('确认分组与独立重复前，请填写实验分组和独立来源编号。可取消勾选并保存草稿。')
-            record = context.read() if changes is None else context.save(changes)
+            record = context.read() if changes is None else context.save(changes, peak_setting=selection)
+            first_pass = remote_fastq.sample_input(self.root, settings, row, record.get('peak_setting')) if row else None
         review_path = f'/api/result-packages/{package.id}/{sample_id}/review' if package else None
         return {'sample_id': sample_id, 'control_id': value(sample, 'control_id'), 'batch': value(sample, 'batch'),
-                'source': source, 'review_path': review_path, **record}
+                'source': source, 'review_path': review_path, **record, 'first_pass_input': first_pass,
+                'local_review_supported': bool(package and package.from_supercomputer and value(sample, 'control_id'))}
 
     def result_package_allowed(self, case):
         if (case.get('summary') or {}).get('data_source') == pair_review.DELIVERY_SCHEMA:
@@ -386,23 +406,58 @@ class Workbench:
                 raise ValueError('SSH 配置已更新，请确认当前账号后再断开。')
             return self.supercomputer_login.disconnect()
 
-    def synchronize_supercomputer(self):
+    def supercomputer_sync_snapshot(self):
+        with self.lock:
+            return copy.deepcopy(self.supercomputer_sync_state)
+
+    def synchronize_supercomputer(self, *, background=False):
         with self.lock:
             if not self.supercomputer_sync.acquire(blocking=False):
+                if background:
+                    return self.supercomputer_sync_snapshot()
                 raise ValueError('已有一次超算同步正在进行')
+            self.supercomputer_sync_state = {
+                'id': uuid.uuid4().hex, 'phase': 'discovering', 'originals': 0, 'started_at': now(),
+            }
+            if background:
+                threading.Thread(target=self._synchronize_supercomputer, daemon=True).start()
+                return self.supercomputer_sync_snapshot()
+        finished = self._synchronize_supercomputer()
+        if finished['phase'] == 'failed':
+            raise ValueError(finished['error'])
+        return finished['result']
+
+    def _synchronize_supercomputer(self):
+        fallback = '暂时无法同步超算，请查看连接状态后重试。'
+        finished = {'phase': 'failed', 'error': fallback}
+
+        def progress(phase, **fields):
+            with self.lock:
+                self.supercomputer_sync_state.update(phase=phase, **fields)
+
         try:
             remote = SupercomputerResults(self.root)
             if not remote.connected():
                 raise ValueError('超算未连接。请先连接 SSH，再刷新同步。')
-            return synchronize(self.root, remote)
+            result = synchronize(self.root, remote, progress=progress)
+            finished = {'phase': 'finished', 'result': result}
+        except ValueError as exc:
+            finished['error'] = str(exc) or fallback
         except (OSError, KeyError, TypeError, subprocess.SubprocessError):
-            raise ValueError('暂时无法同步超算，请查看连接状态后重试。') from None
+            pass
         finally:
-            self.supercomputer_sync.release()
+            with self.lock:
+                self.supercomputer_sync_state.update(finished)
+                self.supercomputer_sync.release()
+        return finished
+
+    def saved_first_pass_setting(self, sample_id):
+        context, _ = self.sample_context_source(sample_id)
+        return context.read().get('peak_setting')
 
     def supercomputer_fastq_status(self):
         try:
-            inputs = remote_fastq.input_status(self.root)
+            inputs = remote_fastq.input_status(self.root, self.saved_first_pass_setting)
             error = ''
         except (OSError, ValueError, KeyError, TypeError) as exc:
             inputs = []
@@ -412,27 +467,95 @@ class Workbench:
                          key=lambda run: run['created_at'], default=None)
             return {'inputs': inputs, 'error': error, 'run': copy.deepcopy(recent)}
 
-    def start_remote_fastq(self, sample_id=None):
-        plan = remote_fastq.plan_inputs(self.root, sample_id)
-        if plan is None:
-            raise ValueError('请从样本库选择已登记首轮输入的样本')
+    def start_remote_fastq(self, sample_id=None, peak_setting_revision=None):
+        with self.lock:
+            plan = remote_fastq.plan_inputs(self.root, sample_id, self.saved_first_pass_setting)
+            if plan is None:
+                raise ValueError('请从样本库选择已登记首轮输入的样本')
+            if plan.get('peak_setting_revision') != peak_setting_revision:
+                raise ValueError('找峰设置已变化，请重新打开样本，核对峰型后再提交。')
+            return self.queue_remote_fastq(plan)
+
+    def register_first_pass(self, sample_id, payload, *, submit=False):
+        if not isinstance(payload, dict):
+            raise ValueError('请在样本下方核对首算输入。')
+        fields = dict(payload)
+        if submit:
+            revision = fields.pop('registration_id', '')
+            if (fields.pop('confirmed', False) is not True or not isinstance(revision, str)
+                    or not re.fullmatch(IMAGE_ID, revision)):
+                raise ValueError('请先核对文件，确认样本和计算方案后再提交。')
+        try:
+            plan = first_pass_registration.checked_plan(self.root, sample_id, fields)
+        except (KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            raise ValueError('无法读取此样本的首算登记或历史文件，请核对团队配置和文件位置。') from exc
+        if submit:
+            if revision != plan['registration_id']:
+                raise ValueError('输入文件或首算设置已变化，请重新核对。')
+            return self.queue_remote_fastq(plan)
+        return {key: plan[key] for key in ('registration_id', 'target', 'batch', 'control', 'data', 'stage')} | {
+            'bam': plan.get('bam_history', '') and plan['bam_history'] + '/' + remote_fastq.bam_input_name(
+                sample_id, plan['bam_kind']), 'control_data': plan.get('control_data', '')}
+
+    def check_igg_pairing(self, package_id, sample_id, payload, *, submit=False):
+        fields = {'control_id', 'directory'} | ({'confirmed', 'pairing_id'} if submit else set())
+        if (not isinstance(payload, dict) or set(payload) != fields
+                or not all(isinstance(payload[key], str) and len(payload[key]) <= 1024 for key in ('control_id', 'directory'))):
+            raise ValueError('请填写 IgG 测序名和超算数据目录。')
+        if submit and (payload['confirmed'] is not True or not isinstance(payload['pairing_id'], str)
+                       or not re.fullmatch(IMAGE_ID, payload['pairing_id'])):
+            raise ValueError('请核对文件并确认这份 IgG 与目标样本配对。')
+        control = payload['control_id'].strip()
+        profile = sample_library.catalog(self.root).get('samples', {}).get(control, {})
+        if profile and profile.get('role') != 'igg':
+            raise ValueError('这个测序名在样本库登记为目标样本，请核对实际 IgG 编号。')
+        try:
+            package = ResultPackage(self.root, package_id)
+            plan = remote_fastq.paired_bam_plan(package, sample_id, control, payload['directory'].strip())
+        except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+            raise ValueError('无法核对目标的历史比对来源或 IgG 输入，请检查交付和超算文件。') from exc
+        if not submit:
+            return {'pairing_id': plan['pairing_id'], 'control': plan['control']}
+        if payload['pairing_id'] != plan['pairing_id']:
+            raise ValueError('目标交付或 IgG 输入已变化，请重新核对文件。')
+        return self.queue_remote_fastq(plan)
+
+    def queue_remote_fastq(self, plan):
+        pairing = plan.get('pairing_id')
+        revision_key = 'pairing_id' if pairing else 'registration_id'
+        revision = plan.get(revision_key)
         with self.lock:
             for run in self.runs.values():
                 if run['status'] == 'remote_pending':
                     if run.get('remote_fastq') and all(run['remote_fastq']['plan'].get(k) == v for k, v in plan.items()):
                         return self.get_run(run['id'])
                     raise ValueError('请等待当前超算作业结束')
-            for package_id in package_ids(self.root):
-                folder = self.root / PACKAGE_HOME / package_id
-                if supercomputer_source(folder) and any(row['sample_id'] == plan['target']
-                                                        for row in ResultPackage(self.root, package_id).targets()):
-                    raise ValueError('样本库已有这份超算交付，可直接打开结果。')
+                if (revision and run['status'] == 'external_results_received'
+                        and run.get('remote_fastq', {}).get('plan', {}).get(revision_key) == revision
+                        and run.get('result_package') in package_ids(self.root)):
+                    return self.get_run(run['id'])
+            if pairing:
+                source = ResultPackage(self.root, plan['paired_source'])
+                if source.supercomputer.get('digest') != plan['paired_source_digest'] or cluster.package_profile(source) != plan['slurm']:
+                    raise ValueError('目标交付或超算配置已变化，请重新核对。')
+            else:
+                for package_id in package_ids(self.root):
+                    folder = self.root / PACKAGE_HOME / package_id
+                    if supercomputer_source(folder):
+                        package = ResultPackage(self.root, package_id)
+                        if not sample_library.paired(package) and any(row['sample_id'] == plan['target']
+                                                                     for row in package.targets()):
+                            raise ValueError('样本库已有这份超算交付，可直接打开结果。')
             remote = SupercomputerResults(self.root)
             if not remote.control('check'):
                 raise ValueError('超算未连接。请先完成 SSH 登录。')
             run_id, at = 'run-' + uuid.uuid4().hex[:12], now()
-            message = '正在检查已有交付和双端 FASTQ。'
-            item = {'id': run_id, 'mode': 'supercomputer_fastq', 'name': '超算首轮计算 · 双端 FASTQ',
+            message = '正在核对匹配 IgG 和目标比对来源。' if pairing else '正在检查已有交付和双端 FASTQ。'
+            name = '补充配对 IgG' if pairing else '超算首轮计算 · 双端 FASTQ'
+            if plan.get('registration_id'):
+                name = '配对首算 · 目标和 IgG' if plan['control'] else '单样本首算 · 已有 BAM'
+                message = '正在检查超算已有交付和已确认的首算输入。'
+            item = {'id': run_id, 'mode': 'supercomputer_fastq', 'name': name,
                     'sample_id': plan['target'], 'status': 'remote_pending', 'created_at': at,
                     'updated_at': at, 'message': message, 'events': [{'at': at, 'message': message}],
                     'actual_model_requests': 0, 'remote_fastq': {
@@ -496,7 +619,8 @@ class Workbench:
                         return
                     if state == 'RUNNING':
                         phase = job.phase(job_id)
-                        message = {'libraries': '正在质控、比对和生成轨道。',
+                        library_message = '正在质控并从历史 BAM 生成轨道。' if initial['plan'].get('stage') == 'bam' else '正在质控、比对和生成轨道。'
+                        message = {'libraries': library_message,
                                    'downstream': '正在找峰、生成热图和做峰注释及 Motif 分析。',
                                    'checksums': '正在核对首轮产物的校验值。',
                                    'complete': '产物已生成，正在等待 Slurm 确认。'}.get(phase, '首轮计算已开始。')
@@ -691,15 +815,18 @@ class Workbench:
 
     def result_package_case(self, package, sample_id):
         case = package.inspect(sample_id)
+        case['igg_pairing_available'] = remote_fastq.can_add_igg(package, sample_id)
         context, _ = self.sample_context_source(sample_id, package)
         record = context.read()
         case['experiment_verification'] = {key: record[key] for key in ('confirmed', 'revision', 'updated_at')}
+        case['experiment_verification']['has_supplement'] = bool(record['values'] or record['images'])
         if case['summary'] and record['confirmed']:
             summary = case['summary']
             case['summary'] = {**summary, 'experiment_context': {
                 **summary['experiment_context'], **dict.fromkeys(record['confirmed'], 'confirmed'),
             }}
         case['model_allowed'] = bool(case['summary'] and self.result_package_allowed(case))
+        case['local_review_supported'] = (case['summary'] or {}).get('data_source') == pair_review.DELIVERY_SCHEMA
         case['remote_rerun_available'] = cluster.eligible(package, case)
         with self.lock:
             matches = [r for r in self.runs.values() if r.get('result_package') == package.id
@@ -759,12 +886,17 @@ class Workbench:
             self.runs[run_id] = item
         return self.get_run(run_id)
 
-    def create_result_package_review(self, package_id, sample_id, *, parameter_trial=False, context_revision=None):
+    def create_result_package_review(self, package_id, sample_id, *, parameter_trial=False, context_revision=None,
+                                     review_supplement=False):
         package = ResultPackage(self.root, package_id)
         case = self.result_package_case(package, sample_id)
         if not case['summary']:
             raise ValueError(case['review_issue'])
-        if not case['model_allowed']:
+        if review_supplement:
+            if not case['local_review_supported'] or not case['experiment_verification']['has_supplement']:
+                raise ValueError('图文复核需要已核验的配对结果和已保存的实验补充资料。')
+            self.model.local_vision.require_ready()
+        elif not case['model_allowed']:
             if case['source'] == 'supercomputer' and case['summary']['data_source'] == pair_review.DELIVERY_SCHEMA:
                 setup = self.model.status()
                 if not setup['team_model_name']:
@@ -775,7 +907,7 @@ class Workbench:
             raise ValueError('当前配对结果可在本地核对，外部模型使用范围尚未登记')
         if parameter_trial and not case['remote_rerun_available']:
             raise ValueError('这份交付包缺少可核对的超算找峰输入、软件或提交配置')
-        if not self.model.status()['model_connected']:
+        if not review_supplement and not self.model.status()['model_connected']:
             raise ValueError('请先完成模型连接检查')
         verification = case['experiment_verification']
         if context_revision is not None and context_revision != verification['revision']:
@@ -803,6 +935,8 @@ class Workbench:
                     'experiment_verification': verification, 'events': []}
             if context_revision is not None:
                 item['name'] = '实验核对后 · 配对质控复核'
+            if review_supplement:
+                item.update(name='本地图文复核', local_supplement=True)
             if reviewed_rerun_id:
                 item['reviewed_rerun_id'] = reviewed_rerun_id
             elif case['remote_rerun_available']:
@@ -891,7 +1025,10 @@ class Workbench:
                         after = job.collect(job_id, package)
                         self.remote_rerun_progress(run_id, 'reviewing', '超算产物已核对，正在复评前后变化。', after=after)
                         break
-                    if state in ('PENDING', 'CONFIGURING', 'REQUEUED', 'REQUEUE_HOLD', 'RESIZING',
+                    if state in ('ANNOTATING', 'ENRICHING'):
+                        stage = '新峰注释' if state == 'ANNOTATING' else '新峰 Motif 富集'
+                        self.remote_rerun_progress(run_id, state, f'超算正在计算{stage}。')
+                    elif state in ('PENDING', 'CONFIGURING', 'REQUEUED', 'REQUEUE_HOLD', 'RESIZING',
                                  'RUNNING', 'COMPLETING', 'SUSPENDED', 'STAGE_OUT'):
                         self.remote_rerun_progress(run_id, state, f'超算作业 {job_id} 的状态为 {state}。')
                     else:
@@ -937,7 +1074,10 @@ class Workbench:
                     or plan['before'] != {**before, 'qvalue': evidence['settings']['qvalue']}):
                 raise ValueError('回传统计与已确认的样本、原统计或找峰参数不一致。')
             context, _ = self.sample_context_source(run['sample_id'], package)
-            record = context.read()
+            with self.lock:
+                record = context.read()
+                local = run.get('local_supplement') or bool(record['values'] or record['images'])
+                options = {'materials': context.review_material(record)} if local else {}
             confirmations = {key: 'confirmed' if key in record['confirmed'] else 'unconfirmed' for key in pair_review.PENDING}
             payload = {**evidence, 'comparison': {**evidence['comparison'], 'rerun': after},
                        'experiment_context': {**evidence['experiment_context'], **confirmations}}
@@ -946,7 +1086,7 @@ class Workbench:
                 self.runs[run_id]['track_review'].update(
                     rerun=after, peak_executions=1,
                     reassessment_verification={key: record[key] for key in ('confirmed', 'revision', 'updated_at')})
-            reply = self.model.review_pair(payload, on_request=sent, adaptive=True)
+            reply = self.model.review_pair(payload, on_request=sent, adaptive=True, **options)
         except (OSError, ValueError, KeyError, TypeError, IndexError, csv.Error, subprocess.SubprocessError) as exc:
             return self.finish_remote_reassessment(run_id, error=str(exc) or '模型复评未返回有效结果。')
         self.finish_remote_reassessment(run_id, reply=reply)
@@ -1640,13 +1780,27 @@ class Workbench:
 
             if package_case is not None:
                 summary = package_case['summary']
-                request = self.model.review_pair
-                if item.get('remote_proposal') or item.get('reviewed_rerun_id'):
-                    def request(payload, sent):
-                        return self.model.review_pair(payload, on_request=sent, adaptive=True,
-                                                      trial=item.get('parameter_trial', False))
+                local = bool(item.get('local_supplement'))
+                options = {}
+                if local:
+                    package = ResultPackage(self.root, item['result_package'])
+                    context, _ = self.sample_context_source(sample_id, package)
+                    with self.lock:
+                        record = context.read()
+                        if record['revision'] != item['experiment_verification']['revision']:
+                            raise ValueError('实验信息已更新，请重新发起复核。')
+                        options['materials'] = context.review_material(record)
+                adaptive = bool(item.get('remote_proposal') or item.get('reviewed_rerun_id'))
+
+                def request(payload, sent):
+                    if not adaptive and not local:
+                        return self.model.review_pair(payload, sent)
+                    return self.model.review_pair(payload, on_request=sent, adaptive=adaptive,
+                                                  trial=item.get('parameter_trial', False), **options)
+
                 result = review_evidence(summary['data_source'], lambda: (summary, package_case['evidence_sources']),
-                                         lambda: self.result_package_allowed(package_case), self.model.status,
+                                         lambda: local or self.result_package_allowed(package_case),
+                                         (lambda: {'model_connected': True}) if local else self.model.status,
                                          request,
                                          lambda _, decision: package_case['comparison'] if decision['action'] == 'compare_igg' else None,
                                          cancelled, update)
@@ -2160,7 +2314,8 @@ def handler_for(workbench, static_root):
         def do_GET(self):
             path = unquote(urlsplit(self.path).path)
             loopback = {f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}'}
-            if (path.startswith(('/api/library', '/api/differential', '/api/result-packages', '/api/runs/', '/api/supercomputer-results', '/api/sample-context/'))
+            if (path.startswith(('/api/library', '/api/differential', '/api/result-packages', '/api/runs/',
+                                 '/api/supercomputer-results', '/api/sample-context/', '/api/rerun-downstream/', '/api/local-vision'))
                     and self.headers.get('Host') not in loopback):
                 return self.send(403, {'error': '仅接受本地页面的请求'})
             try:
@@ -2172,10 +2327,14 @@ def handler_for(workbench, static_root):
                     return self.send(200, workbench.sample_context(context[2], context[1]))
                 if path == "/api/health":
                     return self.send(200, {"status": "ok", **workbench.setup()})
+                if path == '/api/local-vision':
+                    return self.send(200, workbench.model.local_vision.status())
                 if path == "/api/samples":
                     return self.send(200, {"samples": workbench.samples()})
                 if path == '/api/supercomputer-results':
                     return self.send(200, workbench.supercomputer_connection())
+                if path == '/api/supercomputer-results/sync':
+                    return self.send(200, workbench.supercomputer_sync_snapshot())
                 if path == '/api/supercomputer-results/fastq':
                     return self.send(200, workbench.supercomputer_fastq_status())
                 if path == '/api/supercomputer-results/history-comparison':
@@ -2193,6 +2352,13 @@ def handler_for(workbench, static_root):
                 if match:
                     asset = differential.file(workbench.root, match[1], match[2])
                     return self.send_file(asset, 'application/octet-stream', filename=match[1]+'_'+match[2])
+                rerun = re.fullmatch(rf'/api/rerun-downstream/({cluster.RUN_ID})(?:/({PACKAGE_IDENTIFIER}))?', path)
+                if rerun:
+                    result = cluster.downstream_result(workbench.root, rerun[1], rerun[2])
+                    if rerun[2]:
+                        file, mime = result
+                        return self.send_file(file, mime, filename=f'{rerun[1]}-{rerun[2]}')
+                    return self.send(200, {'results': result})
                 if path == '/api/result-packages':
                     packages = package_ids(workbench.root)
                     return self.send(200, {'packages': packages, 'supercomputer_packages': [
@@ -2337,8 +2503,8 @@ def handler_for(workbench, static_root):
                 return self.send(403, {"error": "请在当前本机工作台页面操作 SSH 登录。"})
             if context and self.headers.get('Origin') != 'http://' + host:
                 return self.send(403, {'error': '请在本机工作台保存实验核对。'})
-            if path == '/api/model/configure' and self.headers.get('Origin') != 'http://' + host:
-                return self.send(403, {'error': '请在当前本机工作台填写模型密钥。'})
+            if path in ('/api/model/configure', '/api/local-vision/download') and self.headers.get('Origin') != 'http://' + host:
+                return self.send(403, {'error': '请在当前本机工作台配置模型。'})
             if not self.headers.get("Content-Type", "").startswith("application/json"):
                 return self.send(415, {"error": "需要 JSON 请求"})
             try:
@@ -2384,15 +2550,25 @@ def handler_for(workbench, static_root):
                     return self.send(400, {'error': 'SSH 登录参数无效。'})
                 if path == '/api/supercomputer-results/sync' and payload == {}:
                     return self.send(200, workbench.synchronize_supercomputer())
+                if path == '/api/supercomputer-results/sync' and payload == {'background': True}:
+                    return self.send(202, workbench.synchronize_supercomputer(background=True))
                 if path == '/api/differential' and isinstance(payload,dict):
                     if self.headers.get('Origin') != 'http://' + host:
                         return self.send(403, {'error':'请从本机工作台确认设计'})
                     return self.send(201,workbench.start_differential(payload))
                 if path == '/api/supercomputer-results/fastq' and isinstance(payload, dict) and (
-                        not payload or set(payload) == {'sample_id'} and isinstance(payload['sample_id'], str)):
+                        not payload or set(payload) in ({'sample_id'}, {'sample_id', 'peak_setting_revision'})
+                        and isinstance(payload['sample_id'], str)):
                     if self.headers.get('Origin') != "http://" + host:
                         return self.send(403, {'error': '请在本机工作台提交首轮计算。'})
-                    return self.send(201, workbench.start_remote_fastq(payload.get('sample_id')))
+                    return self.send(201, workbench.start_remote_fastq(payload.get('sample_id'), payload.get('peak_setting_revision')))
+                registration = re.fullmatch(rf'/api/library/({PACKAGE_IDENTIFIER})/first-pass(/check)?', path)
+                if registration:
+                    if self.headers.get('Origin') != 'http://' + host:
+                        return self.send(403, {'error': '请在本机工作台核对并提交首算。'})
+                    submit = registration[2] is None
+                    result = workbench.register_first_pass(registration[1], payload, submit=submit)
+                    return self.send(201 if submit else 200, result)
                 if path == '/api/supercomputer-results/history-comparison':
                     if self.headers.get('Origin') != 'http://' + host:
                         return self.send(403, {'error': '请从本机工作台提交。'})
@@ -2410,13 +2586,24 @@ def handler_for(workbench, static_root):
                     if not isinstance(payload, dict) or set(payload) != {'other_package'} or not isinstance(payload['other_package'], str):
                         raise ValueError('请选择另一份超算交付包。')
                     return self.send(201, workbench.start_remote_comparison(comparison[1], comparison[2], payload['other_package']))
+                pairing = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/({PACKAGE_IDENTIFIER})/igg-pairing(/check)?', path)
+                if pairing:
+                    if self.headers.get('Origin') != 'http://' + host:
+                        return self.send(403, {'error': '请从本机工作台核对并提交配对 IgG。'})
+                    submit = pairing[3] is None
+                    result = workbench.check_igg_pairing(pairing[1], pairing[2], payload, submit=submit)
+                    return self.send(201 if submit else 200, result)
                 package = re.fullmatch(rf'/api/result-packages/({PACKAGE_IDENTIFIER})/({PACKAGE_IDENTIFIER})/(review|rerun-proposal|record-return)', path)
                 if (package and package[3] == 'review' and isinstance(payload, dict)
-                        and set(payload) == {'context_revision'}
+                        and set(payload) in ({'context_revision'}, {'context_revision', 'review_supplement'})
                         and isinstance(payload['context_revision'], str)
-                        and re.fullmatch(IMAGE_ID, payload['context_revision'])):
+                        and re.fullmatch(IMAGE_ID, payload['context_revision'])
+                        and type(payload.get('review_supplement', False)) is bool):
+                    if payload.get('review_supplement') and self.headers.get('Origin') != 'http://' + host:
+                        return self.send(403, {'error': '请从当前工作台发起图文复核。'})
                     return self.send(201, workbench.create_result_package_review(
-                        package[1], package[2], context_revision=payload['context_revision']
+                        package[1], package[2], context_revision=payload['context_revision'],
+                        review_supplement=payload.get('review_supplement', False),
                     ))
                 if package and payload == {}:
                     package_id, sample_id, action = package.groups()
@@ -2439,6 +2626,8 @@ def handler_for(workbench, static_root):
                     if not isinstance(payload, dict) or set(payload) != {'key'}:
                         raise ValueError('请在接入设置填写个人模型密钥')
                     return self.send(200, workbench.model.configure_team(payload['key']))
+                if path == '/api/local-vision/download' and payload == {}:
+                    return self.send(202, workbench.model.local_vision.start_download())
                 match = re.fullmatch(r"/api/runs/(run-[0-9a-f]{12})/cancel", path)
                 if match:
                     return self.send(200, workbench.cancel_run(match[1]))

@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from decimal import Decimal, InvalidOperation
 
 from .result_packages import chrom_sizes, value
-from .supercomputer_files import RemoteFile, RemoteFileUnavailable
+from .supercomputer_files import READ_BLOCK, RemoteFile, RemoteFileUnavailable
 
 
 DELIVERABLES = {
@@ -39,6 +39,7 @@ TABLE_COLUMNS = {
 }
 COLUMN_ALIASES = {'log2FoldChange': 'log2FC', 'padj': 'fdr', 'FDR': 'fdr'}
 PREVIEW_LIMIT = 8
+REMOTE_ANNOTATION_PREVIEW_BYTES = 8 * READ_BLOCK
 MOTIF_COLUMNS = ('peak_set', 'motif', 'fdr', 'p_value', 'log_p_value', 'matched_target_windows')
 HOMER_COLUMNS = ('consensus', 'target_windows', 'target_percent', 'background_windows', 'background_percent')
 
@@ -52,8 +53,9 @@ def numeric(text, low, high, *, allow_missing=False):
 
 
 class DownstreamResults:
-    def __init__(self, package, sample_id):
+    def __init__(self, package, sample_id, *, homer_originals=None):
         self.package, self.sample_id = package, sample_id
+        self.homer_originals = homer_originals
         self.reference = package.pair(sample_id)['target']['reference']
         self.prefix = f'/api/result-packages/{package.id}/{sample_id}'
         self.samples = {sid for (sid,), row in package.samples.items() if row['reference'] == self.reference}
@@ -98,12 +100,15 @@ class DownstreamResults:
             group['rows'] += 1
             if value(row, 'fdr'):
                 group['zero_fdr' if Decimal(row['fdr']).is_zero() else 'nonzero_fdr'] += 1
-        declared = all(self.package.manifest.get(('', kind, self.reference)) for kind in originals.values())
-        if declared:
+        paths = self.homer_originals
+        if paths is None:
+            paths = {set_id: self.package.delivery_asset(self.sample_id, 'package', kind)
+                     for set_id, kind in originals.items()} if all(
+                self.package.manifest.get(('', kind, self.reference)) for kind in originals.values()) else {}
+        if paths:
             expected = defaultdict(deque)
             keys = ('motif', 'p_value', 'log_p_value', 'fdr')
-            for set_id, kind in originals.items():
-                path = self.package.delivery_asset(self.sample_id, 'package', kind)
+            for set_id, path in paths.items():
                 with path.open(encoding='utf-8-sig', newline='') as stream:
                     reader = csv.reader(stream, delimiter='\t', strict=True)
                     fields = next(reader, [])
@@ -123,9 +128,9 @@ class DownstreamResults:
                 raise ValueError('Motif 汇总表缺少 HOMER 原始条目')
             columns = [*columns, *HOMER_COLUMNS]
         return {'groups': groups, 'columns': columns, 'rows': [[row.get(key, '') for key in columns] for row in rows],
-                'from_homer': declared}
+                'from_homer': bool(paths)}
 
-    def table(self, kind, path, peaks):
+    def table(self, kind, path, peaks, *, limit=None):
         if kind in ('counts', 'diff_peaks', 'descriptive_peaks') and peaks is None:
             raise ValueError('请先交付可核对的统一峰集 BED')
         preview, seen, count = [], set(), 0
@@ -134,7 +139,8 @@ class DownstreamResults:
         summary = self.package.remote_index.get('exploration') if kind == 'descriptive_peaks' else None
         directions = {'A': 0, 'B': 0, 'equal': 0}
         totals = [0, 0]
-        with path.open(encoding='utf-8-sig', newline='') as stream:
+        options = {'block_size': 64 * 1024} if limit is not None and isinstance(path, RemoteFile) else {}
+        with path.open(encoding='utf-8-sig', newline='', **options) as stream:
             reader = csv.reader(stream, delimiter='\t', strict=True)
             fields = next(reader, [])
             if kind != 'counts':
@@ -231,6 +237,8 @@ class DownstreamResults:
                 count += 1
                 if len(preview) < PREVIEW_LIMIT:
                     preview.append([row[key] for key in shown])
+                if limit is not None and count >= limit:
+                    break
         if kind in ('counts', 'descriptive_peaks') and seen != peaks:
             raise ValueError('计数矩阵的峰编号未覆盖统一峰集')
         result = {'count': count, 'columns': shown, 'preview': preview}
@@ -248,7 +256,7 @@ class DownstreamResults:
             results = []
             for entry in cached:
                 kind = entry['kind']
-                if entry['status'] == 'ready':
+                if entry['status'] in ('ready', 'preview'):
                     try:
                         path, _ = self.artifact(kind)
                         if isinstance(path, RemoteFile):
@@ -269,11 +277,14 @@ class DownstreamResults:
                 continue
             try:
                 path, filename = self.artifact(kind)
+                preview_only = (kind == 'peak_annotation' and isinstance(path, RemoteFile)
+                                and path.size > REMOTE_ANNOTATION_PREVIEW_BYTES)
                 if kind == 'consensus_peaks':
                     peaks, preview = self.consensus(path)
                 else:
-                    preview = self.table(kind, path, peaks)
-                results.append({**entry, **preview, 'status': 'ready', 'url': f'{self.prefix}/downstream/{kind}', 'filename': filename})
+                    preview = self.table(kind, path, peaks, limit=PREVIEW_LIMIT if preview_only else None)
+                results.append({**entry, **preview, 'status': 'preview' if preview_only else 'ready',
+                                'url': f'{self.prefix}/downstream/{kind}', 'filename': filename})
             except RemoteFileUnavailable as exc:
                 results.append({**entry, 'status': 'unavailable', 'message': str(exc)})
             except (ValueError, OSError, csv.Error, InvalidOperation) as exc:
@@ -313,6 +324,7 @@ def result_report(package_id, case, downstream):
     report.extend(['', '## 下游产物', '', '| 产物 | 状态 |', '| --- | --- |'])
     for item in downstream:
         status = (f'已读入 {item["count"]:,} 行' if item['status'] == 'ready' else
+                  f'预览前 {item["count"]:,} 行，完整表留在超算' if item['status'] == 'preview' else
                   {'invalid': '待修正', 'unavailable': '暂不可读'}.get(item['status'], '待交付'))
         report.append(f'| {item["label"]} | {status} |')
     if case['issues']:

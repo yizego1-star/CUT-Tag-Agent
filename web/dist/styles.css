@@ -274,6 +274,9 @@ summary { padding: 12px 0; color: var(--accent); font-size: 13px; }
 .sample-context-body > fieldset { border: 0; margin: 0; padding: 14px 19px; min-width: 0; }
 .sample-context-body section + section { margin-top: 16px; }
 .sample-context-checks { padding: 12px 14px; border: 1px solid #cadde8; border-radius: 6px; background: #f1f7fb; }
+#first-pass-peak-field label { display: block; margin: 8px 0 4px; }
+#first-pass-peak-field select { width: min(100%, 15rem); padding: 6px 9px; font: inherit; }
+#first-pass-peak-help { margin: 8px 0 0; }
 .sample-context-checklist {
   margin: 8px 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(164px, 100%), 1fr)); gap: 6px;
 }
@@ -296,10 +299,28 @@ summary { padding: 12px 0; color: var(--accent); font-size: 13px; }
 .sample-context-fields textarea { resize: vertical; }
 .sample-context-fields :is(input, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .sample-context-notes { grid-column: 1 / -1; }
+#igg-pairing .sample-context-fields { grid-template-columns: 1fr; }
+.first-pass-options { padding: 0; border: 0; margin: 0 0 12px; }
+.first-pass-options legend { font-weight: 600; margin-bottom: 7px; }
+.first-pass-help, .first-pass-data { margin: 10px 0; }
+.first-pass-data summary { cursor: pointer; }
+#first-pass-preview { margin-bottom: 12px; overflow-wrap: anywhere; }
+#first-pass-preview p + p { margin-top: 6px; }
+#igg-pairing-confirmation { margin: 12px 0; }
+#igg-pairing-connect { display: inline-block; margin-top: 8px; }
+#igg-pairing-connect[hidden] { display: none; }
+#igg-pairing-status { max-width: 100%; overflow-wrap: anywhere; }
+.igg-pairing-card .button { flex-shrink: 0; }
 .sample-context-evidence { border-top: 1px solid var(--line); padding-top: 12px; }
 .sample-context-evidence label { display: block; margin: 5px 0; }
 .sample-context-evidence input { max-width: 100%; }
 .sample-context-evidence .field-help { margin-top: 5px; }
+.local-vision-steps { margin: 10px 0 14px; padding-left: 1.3em; }
+.local-vision-steps li + li { margin-top: 6px; }
+.local-vision-steps a + a { margin-left: 8px; }
+.rerun-downstream, .local-review-evidence { margin-top: 12px; }
+.local-review-evidence ol { padding-left: 1.5em; }
+.local-review-evidence li { overflow-wrap: anywhere; }
 .sample-context-images {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(min(133px, 100%), 1fr)); gap: 9px; margin-top: 8px;
 }

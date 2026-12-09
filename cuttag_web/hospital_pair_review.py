@@ -1,5 +1,6 @@
 """Fixed, identifier-free model inputs for the registered target and IgG pair."""
 from math import isfinite
+import re
 
 
 SCHEMA = 'cuttag_paired_qc_v1'
@@ -9,6 +10,16 @@ DELIVERY_GROUPS = AUTH_GROUPS - {'spikein'}
 PENDING = {'target_antibody', 'biological_replicates', 'control_design', 'igv_review', 'spikein_quantitation'}
 VERIFICATION_PROMPT = ('experiment_context 中的 confirmed 表示人员已核对该项。将核对状态与实际峰和片段统计一起考虑。'
                        '仅凭核对状态不能推断抗体名称、独立样本数量、图像结论或科学验收。')
+PEAK_SETS_PROMPT = (
+    'baseline 的 peak_count 是目标样本未使用 IgG 对照找出的目标峰数，'
+    'comparison 的 peak_count 是同一目标样本使用 IgG 对照找出的目标峰数。'
+    '两者都是目标样本的候选峰，不是分别对 IgG 样本找出的峰数。'
+    '未使用 IgG 对照不代表峰数为零，也不代表没有 IgG 片段。'
+    'target.frip 和 igg.frip 分别是目标片段和 IgG 片段落入该套目标峰的比例。'
+    '输入未提供 IgG 样本单独找峰的数量，不能声称 IgG 样本的峰从无到有或从零增加。'
+    '这里没有提供用于组间差异的统计检验结果。描述变化时使用升高或降低，'
+    '不要判断是否达到统计显著性，也不要把峰数或落峰比例的变化写成统计学显著。'
+)
 QVALUES = (0.005, 0.02)
 SYSTEM = """你负责复核一组 CUT&Tag 目标与匹配 IgG。用中文具体说明已知结果支持什么，以及下一步需要什么。
 settings 描述已经完成的候选窄峰试算。baseline 是无 IgG 找峰。target 和 igg 分别代表目标和对照的双端片段数及落在候选峰内的比例。
@@ -31,7 +42,7 @@ def review_prompt(payload, adaptive=False, *, trial=False):
             old = payload['settings']['qvalue']
             if 'rerun' in payload['comparison']:
                 return (
-                    '超算找峰和结果回传均已完成。baseline 是无 IgG 峰，comparison 是带 IgG 的原结果，'
+                    '超算找峰和结果回传均已完成。baseline 是未使用 IgG 对照的目标峰，comparison 是使用 IgG 对照的目标峰，'
                     'comparison.rerun 是同一批片段重跑的结果。比较两轮带 IgG 的峰数、目标和 IgG 落峰比例。'
                     '放宽阈值时目标落峰比例有增加，或收紧阈值时 IgG 落峰比例有下降，且目标仍有落峰，才可倾向新版。'
                     '解释信号与背景的取舍，科学验收留给人工。已执行的 q 值可在理由中引用。'
@@ -44,14 +55,14 @@ def review_prompt(payload, adaptive=False, *, trial=False):
             phase = (f'用户请求一次参数敏感性试算。根据现有统计选一个可以验证的方向及阈值 {choices}，说明预期变化和代价。'
                      if trial else f'根据证据可保留、补证据，或建议一次阈值试算，可选 q 为 {choices}。')
             phase += '可选动作 keep、request_evidence、tune_igg_qvalue。'
-            return (f'复核真实 CUT&Tag 配对交付。baseline 是无 IgG 峰，comparison 是带 IgG 峰，原 q={old:g}。'
+            return (f'复核真实 CUT&Tag 配对交付。baseline 是未使用 IgG 对照的目标峰，comparison 是使用 IgG 对照的目标峰，原 q={old:g}。'
                     f'{phase}只改带 IgG 找峰的 q，其余设置和有效片段保持一致。科学验收留给人工。'
                     '根据数据独立决定。确认前不会执行。只发七个字段的 JSON 对象。action 填所选动作，bin_size 填 null，'
                     'qvalue 只在建议试算时填数值，其余填 null。assessment 和 reason 用中文，引用实际数值。'
                     'evidence_used 至少含 baseline 和 comparison，可含 settings、experiment_context。'
                     f'{VERIFICATION_PROMPT}{missing}')
         return (
-            '用中文复核一组 CUT&Tag 目标与匹配 IgG。baseline 是无 IgG 找峰，comparison 是带 IgG 找峰；'
+            '用中文复核一组 CUT&Tag 目标与匹配 IgG。baseline 是未使用 IgG 对照的目标峰，comparison 是使用 IgG 对照的目标峰；'
             '两套使用同一对双端片段。settings 是这次交付的实际参数。结合两套峰数、目标落峰比例和 IgG 落峰比例，说明信号保留和背景降低的取舍。'
             'CPM 用于浏览。没有外标定量证据，实验背景以 experiment_context 为准。勿编造信息或据单个指标宣布科学验收。'
             '只输出含六项的 JSON 对象。action 填 keep 或 request_evidence。bin_size 填 null。assessment 和 reason 用中文。'
@@ -81,7 +92,7 @@ def review_prompt(payload, adaptive=False, *, trial=False):
                  '只有存在可检验的问题和两套峰的具体数据依据时才选 tune_igg_qvalue。'
                  '调参时 qvalue 只可选 0.005（检验能否进一步减少 IgG 背景）或 0.02（检验能否保留更多目标信号），其他动作填 null。'
                  '理由写出依据、预期变化和要检查的取舍。信息不足或现有结果已足够时直接停止。')
-        return (f'你复核已有 CUT&Tag 候选窄峰，两份 BAM 和匹配 IgG 固定。baseline 为无 IgG，comparison 为带 IgG 的原结果，q=0.01。'
+        return (f'你复核已有 CUT&Tag 候选窄峰，两份 BAM 和匹配 IgG 固定。baseline 为未使用 IgG 对照的目标峰，comparison 为使用 IgG 对照的目标峰，q=0.01。'
                 f'只允许改变带 IgG 找峰的 MACS3 q 值，最多真跑一次。{igv}{phase}'
                 '不得把峰变多、变少或 FRiP 单项变化当作科学验收。对照目标信号保留与 IgG 背景的取舍。'
                 'Spike-in 定量待确认，与本次候选峰阈值探索无关。禁止推断实验事实、输出命令或路径。'
@@ -318,6 +329,35 @@ def validate_decision(value, payload, adaptive=False):
             or not isinstance(value['action'], str) or value['action'] not in actions
             or any(not isinstance(value[key], str) or not 1 <= len(value[key].strip()) <= 2000 for key in ('assessment', 'reason'))):
         raise ValueError('配对复核的模型回复格式无效')
+    if 'comparison' in payload:
+        text = re.sub(r'[\s,，]', '', value['assessment'] + '。' + value['reason']).lower()
+        misleading = (
+            r'(?:baseline|基线).{0,18}(?:无|没有|不存在|未出现)igg峰',
+            r'(?:comparison|比较组).{0,18}(?:出现|有|检出|检测到)igg峰',
+            r'igg峰(?:数|数量)?.{0,45}(?:baseline|基线).{0,8}(?:的|为|是|=)?(?:0|零)(?:\D|$)',
+        )
+        zero_baseline = (payload['baseline']['peak_count'] > 0 and re.search(
+            r'(?:baseline|基线)(?:的)?(?:目标|候选)?峰(?:数|数量)?(?:为|是|等于|=)(?:0|零)(?:\D|$)', text))
+        if zero_baseline or any(re.search(pattern, text) for pattern in misleading):
+            raise ValueError('模型混淆了是否使用 IgG 对照与 IgG 样本的峰，请按两套目标峰重新解释')
+        counts = {(payload['baseline']['peak_count'], payload['comparison']['peak_count'])}
+        if rerun:
+            counts.add((payload['comparison']['peak_count'], rerun['peak_count']))
+        reported = re.findall(r'(?:峰数|峰数量|peak_count)(?:从|由)(\d+)(?:下降|降低|减少|降|增加|上升|升|变化)(?:至|到|为)?(\d+)', text)
+        if any((int(before), int(after)) not in counts for before, after in reported):
+            raise ValueError('模型引用的前后峰数与交付统计不一致')
+        known_counts = {payload['baseline']['peak_count'], payload['comparison']['peak_count']}
+        if rerun:
+            known_counts.add(rerun['peak_count'])
+        stated_counts = re.findall(
+            r'(?:峰数|峰数量|peak_count)(?:为|是|等于|=|:|：|约)?(\d+)(?![\d.万千百%])', text)
+        if any(int(count) not in known_counts for count in stated_counts):
+            raise ValueError('模型引用的峰数与交付统计不一致')
+        significance = re.sub(r'(?:无|没有|尚无)证据(?:表明|证明)[^。；]{0,60}统计学.{0,4}(?:显著|意义)', '', text)
+        if re.search(r'统计学.{0,4}(?:显著|意义)|统计(?:上|学上)?显著|差异显著|p值.{0,10}显著性|'
+                     r'(?:峰数|peak_count|frip|落峰比例).{0,30}(?:未显著|不显著)|'
+                     r'(?:未|未能|不)(?:达到|达|满足)(?:统计学)?显著(?:性)?(?:水平|标准)', significance):
+            raise ValueError('当前输入没有提供组间差异的统计显著性检验')
     missing, evidence = value['missing_information'], value['evidence_used']
     pending = pending_fields(payload)
     if (not isinstance(missing, list) or any(not isinstance(key, str) or key not in pending for key in missing)

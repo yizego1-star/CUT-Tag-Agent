@@ -136,6 +136,8 @@ def library(app):
                 reference=t['reference'],
                 fromSupercomputer=p.from_supercomputer,
             )
+            if p.supercomputer.get('paired_source'):
+                version['pairedSource'] = p.supercomputer['paired_source']
             originals.append(version)
             if p.from_supercomputer:
                 entry(sid)['originals'].append(version)
@@ -144,6 +146,12 @@ def library(app):
                     control['role'] = 'igg'
                     control['controls'].append(version)
     for row in samples.values():
+        versions = row['originals']
+        if versions:
+            paired_version = next((v for v in versions if v.get('pairedSource') == versions[0]['packageId']), None)
+            if paired_version:
+                versions.remove(paired_version)
+                versions.insert(0, paired_version)
         original = next(iter(row['originals']), {})
         if row['profile'].get('supplemental'):
             original = next((v for v in row['originals'] if v['batch'] == row['profile']['batch']), {})
@@ -173,6 +181,7 @@ def library(app):
                     packageId=p.id,
                     before=r['before'],
                     after=idx['after'],
+                    hasDownstream=bool(idx.get('downstream')),
                 )
             )
         except (OSError, ValueError, KeyError, TypeError) as exc:

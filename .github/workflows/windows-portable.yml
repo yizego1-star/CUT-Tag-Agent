@@ -21,6 +21,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$dir/runtime/python.exe" -B -X utf8 -m unittest discover -s tests -p test_supercomputer_rerun.py -k test_workbench_submits_receives_reviews_and_reruns_after_confirmation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check current Windows app features
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP '生信 工作台'
+          $env:CUTTAG_NATIVE_SSH_INTEGRATION = '1'
+          & "$dir/runtime/python.exe" -B -X utf8 -m unittest discover -s tests -p test_windows_native_ssh.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$dir/runtime/python.exe" -B -X utf8 -m unittest discover -s tests -p test_remote_posix_paths.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$dir/runtime/python.exe" -B -X utf8 -m unittest discover -s tests -p test_igg_pairing.py -k test_confirmed_pair_reuses
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$dir/runtime/python.exe" -B -X utf8 -m unittest discover -s tests -p test_igg_pairing.py -k test_missing_files_and_changed_inputs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$dir/runtime/python.exe" -B -X utf8 -m unittest discover -s tests -p test_supercomputer_rerun.py -k test_model_rejects
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$dir/runtime/python.exe" -B -X utf8 -m unittest discover -s tests -p test_supercomputer_rerun.py -k test_saved_note_and_image
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: CUTTag-Windows-x64

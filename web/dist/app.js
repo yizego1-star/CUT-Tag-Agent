@@ -15,15 +15,18 @@ const state = { samples: [], runs: [], archivedRunIds: new Set(), setup: {}, sel
   stopping: new Set(), deciding: new Set(), archiving: new Set(),
   chats: new Map(), openChat: null, showArchived: false, runError: "", pollError: "", packageLoad: 0,
   catalog: {samples:[], pairs:[], suggestions:[], errors:[], unmapped:[]}, packageTargets: [], workspacePackage: undefined, workspaceData: null, workspaceMarkup: "", rerunLoad: 0,
-  supercomputerSyncing: false, supercomputerCheck: 0, ssh: {connection: null, config: null, login: {}, busy: false, poll: null},
+  sync: {snapshot: {}, request: 0, timer: null, starting: false, viewVersion: ""},
+  supercomputerCheck: 0, ssh: {connection: null, config: null, login: {}, busy: false, poll: null},
   firstPass: {inputs: [], intent: null, submitting: null, error: null, configError: ""} };
 const views = { workspace: "分析工作台", samples: "样本库", history: "运行记录", settings: "接入设置",
-  "result-packages": "导入计算结果", "rerun-results": "重跑前后对比", differential: "多样本差异分析" };
+  "result-packages": "导入计算结果", "rerun-results": "重跑前后对比", differential: "多样本差异分析", validation: "流程验收" };
 const taskNames = {review:"单样本分析 · Agent", pipeline:"FASTQ 分析与模型复核",
   normalization:"预设 · CPM 与 Spike-in 标准化", igg:"预设 · IgG 对照检查", paired_agent:"配对样本分析 · Agent"};
 const sampleTabs = ["results", "report", "files"];
+let localVisionTimer, localVisionRequest = 0;
 const count = (value) => value == null ? "—" : Number(value).toLocaleString("zh-CN");
 const percent = (value) => value == null ? "—" : (Number(value) * 100).toFixed(2) + "%";
+const peakModeLabel = mode => ({narrow: "窄峰", broad: "宽峰"})[mode] || mode;
 const bytes = (value) => value >= 1e9 ? (value / 1e9).toFixed(2) + " GB" : value >= 1e6 ? (value / 1e6).toFixed(1) + " MB" : value >= 1000 ? Math.round(value / 1000) + " KB" : value + " B";
 const stamp = (value, onlyTime = false) => new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", ...(onlyTime ? {} : { year: "numeric", month: "2-digit", day: "2-digit" }), hour: "2-digit", minute: "2-digit", ...(onlyTime ? { second: "2-digit" } : {}), hour12: false }).format(new Date(value));
 const currentSample = () => state.samples.find((item) => item.id === state.selected) || state.samples[0];
@@ -74,11 +77,11 @@ function showView(route) {
   const gaps = route === "sample-gaps";
   const previousRunId = state.historyRunId;
   let view = difference ? "differential" : runId ? "history" : resultPackage ? "result-packages" : rerunResult ? "rerun-results" :
-    workspace ? "workspace" : library || comparisons || validation || gaps ? "samples" : route;
+    workspace ? "workspace" : validation ? "validation" : library || comparisons || gaps ? "samples" : route;
   if (!views[view] || (view === "rerun-results" && !rerunResult)) view = "workspace";
   document.querySelectorAll(".view").forEach((node) => { node.hidden = node.id !== "view-" + view; });
   document.querySelectorAll(".nav-item").forEach((node) => {
-    const active = node.dataset.view === (resultPackage ? "samples" : rerunResult || difference ? "workspace" : view);
+    const active = node.dataset.view === (resultPackage ? "samples" : rerunResult || difference || validation ? "workspace" : view);
     node.classList.toggle("active", active);
     if (active) node.setAttribute("aria-current", "page");
     else node.removeAttribute("aria-current");
@@ -122,7 +125,6 @@ function showView(route) {
   $("#comparison-panel").hidden = !comparisons;
   $("#gaps-panel").hidden = !gaps;
   if (gaps) renderGaps();
-  $("#validation-panel").hidden = !validation;
   for (const tab of document.querySelectorAll("#view-samples .library-views a")) {
     if (route.split("/")[0] === tab.hash.slice(1)) tab.setAttribute("aria-current","page");
     else tab.removeAttribute("aria-current");
@@ -145,7 +147,12 @@ function showView(route) {
   }
   if (view !== "settings" && !library) state.firstPass.intent = null;
   renderFirstPassLogin();
-  if (view === "settings") renderSettings();
+  if (view === "settings") {
+    renderSettings();
+    loadLocalVision();
+  } else {
+    clearTimeout(localVisionTimer);
+  }
   const ssh = $("#supercomputer-access");
   if (view === "settings" || resultPackage) {
     const inSettings = view === "settings";
@@ -156,6 +163,7 @@ function showView(route) {
     }
     $("#settings-import-packages").hidden = !inSettings;
     loadSupercomputerConnection();
+    loadSupercomputerSync();
   } else {
     clearTimeout(state.ssh.poll);
     $("#supercomputer-ssh-response").value = "";
@@ -198,6 +206,27 @@ function sampleContextButton(sampleId, packageId) {
     aria-haspopup="dialog" aria-controls="sample-context">核对实验信息</button>`;
 }
 
+function renderIggPairing(result, packageId) {
+  if (!result.igg_pairing_available) return "";
+  const sampleId = result.sample_id;
+  const run = state.runs.find(item => item.remote_fastq?.plan.paired_source === packageId &&
+    (activeRun(item) || item.result_package));
+  const paired = run?.result_package || state.packageTargets.find(row => row.pairedSource === packageId)?.packageId;
+  let action;
+  if (paired) {
+    action = `<a class="button primary" href="#${workspaceRoute(sampleId, paired)}">打开配对结果并复核</a>`;
+  } else if (run) {
+    action = `<a class="button secondary" href="#history/${escape(run.id)}">查看配对计算进度</a>`;
+  } else {
+    action = `<button class="button primary" type="button" data-igg-pairing="${resultPackagePath(packageId, sampleId)}"
+      data-sample="${escape(sampleId)}" aria-haspopup="dialog" aria-controls="igg-pairing">补充配对 IgG</button>`;
+  }
+  return `<section class="sample-verification igg-pairing-card" aria-label="配对 IgG">
+    <div><h3>配对 IgG</h3><p>${paired ? "配对交付已核对，可以复核。" :
+      run ? "已确认配对，等待超算回传。" : "填 IgG 测序名和数据目录，生成配对结果后即可复核。"}</p></div>
+    ${action}</section>`;
+}
+
 function resultPackageRoute(packageId, sampleId) {
   return `result-packages/${encodeURIComponent(packageId)}/${encodeURIComponent(sampleId)}`;
 }
@@ -224,6 +253,18 @@ function runRerunRoute(run) {
   return "";
 }
 
+function visibleReviewId() {
+  if (!$("#view-workspace").hidden) return workspaceRun()?.id;
+  if (!$("#view-history").hidden) return state.historyRunId;
+}
+
+function openReturnedComparison(previous, latest) {
+  if (previous && latest?.id === previous.id && !previous.remote_rerun?.after &&
+      latest.remote_rerun?.after && visibleReviewId() === latest.id && !document.querySelector("dialog[open]")) {
+    go(runRerunRoute(latest));
+  }
+}
+
 function renderWorkspaceRerunLink(run) {
   const button = $("#workspace-rerun-results");
   const selected = state.workspacePackage;
@@ -244,7 +285,7 @@ function renderWorkspaceRerunLink(run) {
   button.hidden = !route;
   if (route) {
     button.href = "#" + route;
-    button.textContent = awaiting && !currentResult ? "查看上次结果" : "查看结果";
+    button.textContent = awaiting && !currentResult ? "查看上次对比" : "查看前后对比";
   } else button.removeAttribute("href");
 }
 
@@ -257,12 +298,13 @@ async function loadPackageTargets() {
   const request = state.libraryRequest = Symbol();
   try {
     const catalog = await api("/api/library");
-    if (request !== state.libraryRequest) return state.packageTargets;
+    if (request !== state.libraryRequest) return;
     state.catalog = catalog;
+    state.packageTargets = catalog.originals;
+    document.querySelectorAll("[data-existing-comparisons]").forEach(link => { link.hidden = !catalog.pairs.length; });
     if (!$("#gaps-panel").hidden) renderGaps();
     $("#library-error").hidden = !catalog.errors.length;
     $("#library-error").textContent = catalog.errors.join("。");
-    return catalog.originals;
   } catch (error) {
     if (request === state.libraryRequest) {
       $("#library-error").hidden = false;
@@ -318,7 +360,7 @@ $("#gap-new-sample").onsubmit = async event => {
     const saved = await api("/api/library/samples", {method:"POST",body:JSON.stringify(Object.fromEntries(new FormData(form)))});
     form.reset();
     feedback.textContent = `已登记 ${saved.sample_id}。可继续核对分组和独立来源。`;
-    state.packageTargets = await loadPackageTargets();
+    await loadPackageTargets();
     if (location.hash === "#sample-gaps") {
       if ($("#gap-other")) $("#gap-other").open = true;
       await openSampleContext("/api/sample-context/"+encodeURIComponent(saved.sample_id));
@@ -393,6 +435,40 @@ function renderPackageRerun(result, packageId, resultPage = false) {
   </section>`;
 }
 
+function renderRerunOriginal(result, packageId, sampleId) {
+  const prefix = resultPackagePath(packageId, sampleId);
+  const link = `#${resultPackageRoute(packageId, sampleId)}`;
+  if (!result) return `<section class="library-section"><h3>首算已有结果</h3>
+    <p>首算详情暂时无法读取。</p><a href="${link}">打开首算完整结果</a></section>`;
+  const images = Object.entries(result.images || {});
+  return `<section class="library-section" aria-labelledby="rerun-original-heading">
+    <div class="library-section-heading"><h3 id="rerun-original-heading">首算已有结果</h3>
+      <a class="button secondary" href="${link}">查看首算完整结果</a></div>
+    <p>这里显示首算的质控、信号轨道、热图、峰注释和 Motif。</p>
+    ${result.retained_files?.length ? `<p>文件留在超算。${result.retained_files.map(escape).join("、")}。</p>` : ""}
+    ${result.intake?.design?.targets === 1 ? '<p>重复一致性和差异峰需要确认多份样本的分组与独立重复，然后在多样本差异分析中计算。</p>' : ""}
+    <button class="button secondary" type="button" data-package-downstream="${escape(prefix)}"
+      aria-controls="rerun-original-downstream">查看首算峰注释与 Motif</button>
+    <div id="rerun-original-downstream" aria-live="polite"></div>
+    <details class="log-preview"><summary>查看首算质控、热图和交付文件</summary>
+      ${renderPackageIntake(result.intake, result.tables?.["qc.tsv"])}
+      ${images.length ? `<section class="library-section"><h4>首算信号热图</h4><div class="package-heatmaps">
+        ${images.map(([name, url]) => `<figure><img class="result-plot" src="${escape(url)}" loading="lazy" alt="${name === "target-tss.png" ? "目标信号热图" : "IgG 信号热图"}">
+          <figcaption><a href="${escape(url)}" download>下载热图</a></figcaption></figure>`).join("")}
+      </div></section>` : ""}
+      ${renderDeliveryFiles(result, prefix)}
+    </details>
+  </section>`;
+}
+
+function rerunDownstream(runId) {
+  const id = encodeURIComponent(runId);
+  return `<div class="rerun-downstream">
+    <button class="button secondary" type="button" data-rerun-downstream="${id}"
+      aria-controls="rerun-downstream-${id}">查看新峰注释与 Motif</button>
+    <div id="rerun-downstream-${id}" aria-live="polite"></div></div>`;
+}
+
 const peakSetNames = {with_IgG: "带 IgG", without_IgG: "无 IgG"};
 const downstreamColumns = {peak_set: "峰集", peak_id: "峰编号", chrom: "染色体", start: "起点", end: "终点",
   sample_a: "样本 A", sample_b: "样本 B", correlation: "信号相关系数", peak_overlap: "峰覆盖重叠比例", contrast: "比较说明",
@@ -406,9 +482,16 @@ function renderDownstreamResults(results) {
     <th scope="col">产物</th><th scope="col">检查结果</th><th scope="col">文件</th>
     </tr></thead><tbody>${results.map(item => `<tr>
       <th scope="row">${escape(item.label)}</th><td>${item.status === "ready" ? `已读取 ${count(item.count)} 行` :
+        item.status === "preview" ? `已预览前 ${count(item.count)} 行，完整表留在超算` :
+        item.status === "empty" ? (item.kind === "motif_enrichment" ? "没有可用于 Motif 检验的匹配窗口" : "本次没有候选峰") :
+        item.status === "failed" ? "计算未完成，请查看日志" :
         item.message ? `${item.status === "unavailable" ? "暂不可读" : "待修正"}
           <span class="table-secondary">${escape(item.message)}</span>` : "待交付"}</td>
-      <td>${item.status === "ready" ? `<a href="${escape(item.url)}" download>下载</a>` : "—"}</td></tr>`).join("")}</tbody></table></div>
+      <td><div class="library-files">
+        ${item.url ? `<a href="${escape(item.url)}" download>下载完整表</a>` : item.log ? "" : "—"}
+        ${item.raw_url ? `<a href="${escape(item.raw_url)}" download>HOMER 原表</a>` : ""}
+        ${item.log ? `<a href="${escape(item.log)}" download>${escape(item.label)}日志</a>` : ""}
+      </div></td></tr>`).join("")}</tbody></table></div>
     ${results.filter(item => item.preview?.length && !item.motif).map(item => `<details class="log-preview"><summary>${escape(item.label)}预览（${item.preview.length} 行）</summary>
       <div class="table-wrap"><table aria-label="${escape(item.label)}预览"><thead><tr>${item.columns.map(key => `<th scope="col">${escape(downstreamColumns[key] || key)}</th>`).join("")}</tr></thead>
         <tbody>${item.preview.map(row => `<tr>${row.map((value, index) => `<td>${escape(item.columns[index] === "peak_set" ? peakSetNames[value] || value : value)}</td>`).join("")}</tr>`).join("")}</tbody></table></div></details>`).join("")}
@@ -510,7 +593,7 @@ function renderDeliveryFiles(result, prefix) {
     ${result.intake?.delivery_notes_issue ? `<p class="field-help">${escape(result.intake.delivery_notes_issue)}</p>` : ""}
     ${settings.length ? `<div class="table-wrap"><table aria-label="轨道与找峰参数"><thead><tr><th>产物</th><th>运行参数</th><th>文件</th></tr></thead><tbody>
       ${settings.map(([name, row]) => {
-        const params = [row.normalization, row.bin_bp && `${row.bin_bp} bp`, row.peak_mode === "narrow" ? "窄峰" : row.peak_mode,
+        const params = [row.normalization, row.bin_bp && `${row.bin_bp} bp`, peakModeLabel(row.peak_mode),
           row.qvalue && `q = ${row.qvalue}`, row.tool_version && `MACS3 ${row.tool_version}`, row.scope === "whole_genome" && "全基因组"].filter(Boolean);
         return `<tr><th scope="row">${escape(names[name] || name)}</th><td>${escape(params.join(" · ") || "—")}</td>
           <td><a href="${escape(prefix + "/files/" + name)}" download>下载</a></td></tr>`;
@@ -579,7 +662,7 @@ function renderResultPackage(result, packageId, pair) {
   const showMatrix = signal || (matrix && settings.every(row => row && ["regions", "upstream_bp", "downstream_bp", "bin_bp"].every(key => row[key] === matrix[key])));
   const signalFiles = (result.reports || []).filter(row => ["tss_matrix", "average_signal"].includes(row.kind));
   const actions = pair ? `<a class="button secondary" href="#${sampleLibraryRoute(result.sample_id)}">查看样本与实验核对</a>` :
-    `${sampleContextButton(result.sample_id, packageId)} <a class="button primary" href="#${workspaceRoute(result.sample_id, packageId)}">在工作台复核</a>`;
+    `${sampleContextButton(result.sample_id, packageId)} <a class="button primary" href="#${workspaceRoute(result.sample_id, packageId)}">${result.summary ? "在工作台复核" : "在工作台查看"}</a>`;
   return `<section class="library-section">
     <div class="sample-heading library-section-heading"><div><h2>${escape(result.sample_id)}</h2>
       <p>参考 ${escape(result.reference)}${result.control_id ? ` · 匹配 IgG ${escape(result.control_id)}` : " · 样本表无匹配 IgG"}${result.sample_metadata?.batch ? ` · 批次 ${escape(result.sample_metadata.batch)}` : ""}${result.storage === "remote" ? " · 轨道和报告通过 SSH 读取" : ""}</p></div>
@@ -594,6 +677,7 @@ function renderResultPackage(result, packageId, pair) {
       <td>${count(row.peak_count)}</td><td>${result.peak_widths?.[key]?.toFixed(1) ?? "—"}</td>
       <td>${percent(row.target.frip)}</td><td>${percent(row.igg?.frip)}</td></tr>`).join("")}</tbody></table></div>` : ""}
   </section>
+  ${renderIggPairing(result, packageId)}
   ${renderPackageIntake(result.intake, result.tables["qc.tsv"])}
   ${renderPackageRerun(result, packageId)}
   ${result.view ? `<section class="library-section" aria-labelledby="package-tracks"><div class="library-section-heading">
@@ -634,14 +718,15 @@ function renderResultPackage(result, packageId, pair) {
   </section>`;
 }
 
-async function loadResultPackage(packageId, sampleId) {
+async function loadResultPackage(packageId, sampleId, reloadCatalog = true) {
   const request = ++state.packageLoad;
   const content = $("#result-package-content"), status = $("#result-package-status");
   content.innerHTML = "";
   status.textContent = "正在读取交付…";
   try {
-    state.packageTargets = await loadPackageTargets();
+    if (reloadCatalog) await loadPackageTargets();
     if (request !== state.packageLoad) return;
+    renderSampleSelection();
     const samples=workflowSamples().filter(row=>row.packageId);
     const chosen=packageId || samples[0]?.packageId;
     if(!chosen) {
@@ -671,6 +756,7 @@ async function loadResultPackage(packageId, sampleId) {
 
 const sshPending = () => ["connecting", "waiting", "cancelling"].includes(state.ssh.login.phase);
 const sshPanelVisible = () => !$("#supercomputer-access").closest(".view").hidden;
+const syncRunning = (phase = state.sync.snapshot.phase) => ["discovering", "originals", "comparisons", "differential"].includes(phase);
 
 function renderSshButtons() {
   const {connection, config, busy} = state.ssh, pending = sshPending();
@@ -691,7 +777,10 @@ function renderSshButtons() {
   cancel.hidden = connected || !pending;
   cancel.disabled = busy || state.ssh.login.phase === "cancelling";
   $("#supercomputer-ssh-send").disabled = busy;
-  $("#sync-supercomputer-results").disabled = !connected || edited || busy || pending || state.supercomputerSyncing;
+  const syncButton = $("#sync-supercomputer-results");
+  const syncing = state.sync.starting || syncRunning();
+  syncButton.textContent = syncing ? "同步中" : "刷新同步";
+  syncButton.disabled = !connected || edited || busy || pending || syncing || !!state.ssh.directoryIssue;
 }
 
 function renderSupercomputerConnection({connection, login = {}, config, account, directories, directory_issue, team_login}) {
@@ -701,6 +790,7 @@ function renderSupercomputerConnection({connection, login = {}, config, account,
   const connected = connection === "connected", prompt = connected ? null : login.prompt;
   state.ssh.connection = connection;
   state.ssh.login = connected ? {} : login;
+  state.ssh.directoryIssue = directory_issue;
   if (config !== undefined) {
     if (field.value === (state.ssh.config ?? field.defaultValue)) field.value = config;
     state.ssh.config = config;
@@ -736,14 +826,15 @@ function renderSupercomputerConnection({connection, login = {}, config, account,
 function renderFirstPassLogin() {
   const {intent} = state.firstPass;
   $("#first-pass-login").hidden = !intent;
-  $("#first-pass-login-message").textContent = intent ? `${intent} 登录超算后将开始首算。` : "";
+  const mode = state.firstPass.intentSetting?.mode;
+  $("#first-pass-login-message").textContent = intent ? `${intent} 登录超算后将开始${mode ? peakModeLabel(mode) : ""}首算。` : "";
 }
 
 async function requestFirstPass(sampleId) {
   if (state.firstPass.intent || state.firstPass.submitting || state.runs.some(run => run.status === "remote_pending")) return;
   const input = state.firstPass.inputs.find(item => item.sample_id === sampleId);
   if (!input?.can_start || workflowSamples().some(row => row.sampleId === sampleId && row.packageId)) return;
-  Object.assign(state.firstPass, {intent: sampleId, error: null});
+  Object.assign(state.firstPass, {intent: sampleId, intentSetting: input.peak_setting, error: null});
   renderSamples();
   await loadSupercomputerConnection();
   if (state.firstPass.intent !== sampleId) return;
@@ -755,14 +846,16 @@ async function submitFirstPass() {
   const sampleId = state.firstPass.intent;
   if (!sampleId || state.firstPass.submitting) return;
   const route = location.hash;
+  const payload = {sample_id: sampleId};
+  if (state.firstPass.intentSetting) payload.peak_setting_revision = state.firstPass.intentSetting.revision;
   Object.assign(state.firstPass, {intent: null, submitting: sampleId, error: null});
   renderFirstPassLogin();
   if (!$("#view-samples").hidden) renderSamples();
   try {
-    const run = await api("/api/supercomputer-results/fastq", {method: "POST", body: JSON.stringify({sample_id: sampleId})});
+    const run = await api("/api/supercomputer-results/fastq", {method: "POST", body: JSON.stringify(payload)});
     state.runs = [run, ...state.runs.filter(item => item.id !== run.id)];
     if (run.result_package) {
-      state.packageTargets = await loadPackageTargets().catch(() => state.packageTargets);
+      await loadPackageTargets().catch(() => {});
       renderSampleSelection();
     }
     if (location.hash === route) go(sampleLibraryRoute(sampleId));
@@ -855,40 +948,78 @@ $("#supercomputer-ssh-challenge").addEventListener("submit", event => {
 });
 $("#supercomputer-ssh-cancel").addEventListener("click", () => postSupercomputerLogin("cancel"));
 
-async function syncSupercomputerResults() {
-  if (state.supercomputerSyncing) return;
-  state.supercomputerSyncing = true;
-  const button = $("#sync-supercomputer-results"), status = $("#supercomputer-sync-status");
-  const route = location.hash;
-  button.disabled = true;
-  status.textContent = "正在核对超算交付包并登记摘要…";
+function syncMessage(sync) {
+  if (sync.phase === "idle") return "";
+  if (sync.phase === "failed") return sync.error;
+  if (sync.phase === "finished") {
+    const {packages, errors, originals, differential = [], reruns = []} = sync.result;
+    const ready = originals ? `已同步 ${count(originals)} 份原始交付，可在分析工作台选样本。` : "未找到可同步的原始交付。";
+    const comparisons = packages.length - originals;
+    return ready + (comparisons ? ` 双样本比较 ${count(comparisons)} 份。` : "") +
+      (reruns.length ? ` 重跑记录 ${count(reruns.length)} 份。` : "") +
+      (differential.length ? ` 差异分析及验收记录 ${count(differential.length)} 份。` : "") +
+      (errors.length ? ` 部分内容同步失败。 ${errors.map(row => `${row.folder} · ${row.message}`).join("。")}` : "");
+  }
+  const phaseText = {
+    discovering: "正在查找超算交付…",
+    originals: `正在核对第 ${count(sync.current)} / ${count(sync.total)} 份原始交付…`,
+    comparisons: "正在同步双样本比较和重跑记录…",
+    differential: "正在同步差异分析及验收记录…",
+  }[sync.phase];
+  const ready = sync.originals ? ` 已有 ${count(sync.originals)} 份原始交付可用。` : "";
+  const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(sync.started_at)) / 1000));
+  const elapsed = Number.isFinite(seconds) && seconds > 0 ? ` 已用时 ${count(seconds)} 秒。` : "";
+  return phaseText + ready + elapsed;
+}
+
+async function refreshImportedDeliveries() {
+  await loadPackageTargets();
+  state.libraryData = null;
+  renderSampleSelection();
+  const workspace = workspacePackagePath();
+  state.workspaceData = null;
+  if (!$("#view-workspace").hidden) {
+    if (workspace) loadWorkspacePackage(workspace);
+    renderRun();
+  }
+  if (!$("#view-samples").hidden) {
+    if (!$("#samples-content").hidden) renderSamples();
+    if (!$("#comparison-panel").hidden) renderComparisons();
+  }
+  const match = /^#result-packages(?:\/([^/]+)(?:\/([^/]+))?)?$/.exec(location.hash);
+  if (match) loadResultPackage(match[1], match[2], false);
+}
+
+async function loadSupercomputerSync(start = false) {
+  const sync = state.sync, status = $("#supercomputer-sync-status");
+  if (sync.starting || (start && syncRunning())) return;
+  clearTimeout(sync.timer);
+  const request = ++sync.request;
+  if (start) {
+    sync.starting = true;
+    status.textContent = "正在查找超算交付…";
+    renderSshButtons();
+  }
   try {
-    const {packages, errors, differential = [], reruns = []} = await api("/api/supercomputer-results/sync", {method: "POST", body: "{}"});
-    const changed = packages.filter(row => !row.reused);
-    status.textContent = packages.length ? `已核对 ${count(packages.length)} 个超算交付包，更新 ${count(changed.length)} 份记录。` :
-      errors.length ? "同步未完成。" : "目录下暂无可同步的超算交付包。";
-    if (reruns.length) status.textContent += ` 重跑记录 ${reruns.length} 份。`;
-    if (differential.length) status.textContent += ` 差异分析与流程验收记录共 ${differential.length} 份。`;
-    if (errors.length) status.textContent += ` ${errors.map(row => `${row.folder} ${row.message}`).join("。")}`;
-    if (packages.length) {
-      state.workspaceData = null;
-      state.libraryData = null;
-      state.packageTargets = await loadPackageTargets();
-      renderSampleSelection();
-      if (!$("#view-samples").hidden) renderSamples();
-      if (route === location.hash && route.startsWith("#result-packages")) {
-        const current = route.split("/");
-        const next = changed.find(row => row.sample_id === current[2] && state.packageTargets.some(s => s.packageId === row.package_id));
-        if (next) go(resultPackageRoute(next.package_id, next.sample_id));
-        else loadResultPackage(current[1], current[2]);
-      }
+    const next = await api("/api/supercomputer-results/sync", start ?
+      {method: "POST", body: JSON.stringify({background: true})} : {});
+    if (request !== sync.request) return;
+    sync.snapshot = next;
+    status.textContent = syncMessage(next);
+    const version = [next.id, next.originals, next.phase === "finished"].join("/");
+    if ((next.originals || next.phase === "finished") && version !== sync.viewVersion) {
+      await refreshImportedDeliveries();
+      if (request === sync.request) sync.viewVersion = version;
     }
   } catch (error) {
-    status.textContent = error.message;
+    if (request === sync.request) status.textContent = error.message;
   } finally {
-    state.supercomputerSyncing = false;
-    renderSshButtons();
-    loadSupercomputerConnection();
+    if (request === sync.request) {
+      sync.starting = false;
+      renderSshButtons();
+      if (syncRunning()) sync.timer = setTimeout(loadSupercomputerSync, 1500);
+      else if (sshPanelVisible() && sync.snapshot.phase === "failed") loadSupercomputerConnection();
+    }
   }
 }
 
@@ -931,12 +1062,19 @@ async function loadRerunResults(runId, packageId, sampleId) {
       if (run.remote_rerun?.after) {
         const {plan, job_id: job, after} = run.remote_rerun;
         const base = `/api/runs/${encodeURIComponent(run.id)}`;
+        const original = await api(resultPackagePath(run.result_package, run.sample_id)).catch(() => null);
+        if (request !== state.rerunLoad) return;
         back.href = "#" + workspaceRoute(run.sample_id, run.result_package);
         identity = [run.sample_id, `匹配 IgG ${plan.control}`, `Slurm 作业 ${job}`];
         details = `<section class="rerun-comparison"><h3>超算重跑前后</h3>${renderRerunMetrics(plan.before, after)}
           <div class="library-files"><a href="${resultPackagePath(run.result_package,run.sample_id)}/files/with-igg.bed" download>首版峰 BED</a>
           <a href="${base}/artifacts/rerun.bed" download>重跑峰 BED</a>
-          <a href="${base}/artifacts/peak_qc.tsv" download>重跑统计</a><a href="${base}/artifacts/receipt.json" download>参数与作业记录</a></div></section>
+          <a href="${base}/artifacts/peak_qc.tsv" download>重跑统计</a><a href="${base}/artifacts/receipt.json" download>参数与作业记录</a>
+          <a href="${base}/artifacts/macs3.log" download>找峰运行日志</a></div></section>
+          <section class="library-section"><h3>本次重跑的下游结果</h3>
+            ${plan.downstream_version ? rerunDownstream(run.id) : '<p>此历史任务只重算了找峰和落峰统计。</p>'}
+          </section>
+          ${renderRerunOriginal(original, run.result_package, run.sample_id)}
           ${renderIgvViewer(`/igv-view.html?run=${encodeURIComponent(run.id)}`, "这次只调整了找峰阈值。两轮共用同一份信号，下面的色条显示哪些位置被判为峰。")}
           <a href="#history/${encodeURIComponent(run.id)}">查看对应任务</a>`;
       } else {
@@ -964,20 +1102,21 @@ function renderStartButton(run = workspaceRun()) {
   const result = state.workspaceData?.result, connected = state.setup.model_connected && state.setup.minimal_summary_allowed;
   const packageMode = !!state.workspacePackage, review = packageMode || mode === "review" || mode === "paired_agent";
   const preset = mode === "normalization" || mode === "igg", toolsReady = state.setup.pipeline_runtime?.ready;
-  const model = packageMode ? result?.model_allowed && connected : modelReady();
+  const local = packageMode && result?.local_review_supported && result.experiment_verification?.has_supplement;
+  const model = packageMode ? local || (result?.model_allowed && connected) : modelReady();
   let blocker = "";
-  if (packageMode) {
-    if (result?.review_issue) blocker = result.review_issue;
+  if (packageMode && !local) {
+    if (result?.review_issue) blocker = result.igg_pairing_available ? "配对交付核验完成后可复核。" : result.review_issue;
     else if (result && !state.setup.model_key_configured) blocker = state.setup.team_model_setup_available ?
       "请到接入设置填写自己的模型密钥并验证。" : "本机尚未配置模型。请在接入设置查看部署步骤。";
     else if (result && !state.setup.minimal_summary_allowed) blocker = "本机尚未启用交付摘要复核，请检查团队模型设置。";
     else if (result && !result.model_allowed) blocker = "请在接入设置核对这份交付所需的团队授权与模型配置。";
     else if (result && !connected) blocker = "请在接入设置点击「测试模型」，通过后即可复核。";
-  } else if (sample?.pair && !model) {
+  } else if (!packageMode && sample?.pair && !model) {
     blocker = modelAuthorized() ? "请在接入设置检查模型连接。" : "该样本的模型复核权限待登记。";
-  } else if (((review && modelAuthorized()) || preset) && !model) {
+  } else if (!packageMode && ((review && modelAuthorized()) || preset) && !model) {
     blocker = "请在接入设置检查模型连接。";
-  } else if (sample && !toolsReady && mode !== "igg") {
+  } else if (!packageMode && sample && !toolsReady && mode !== "igg") {
     blocker = "本地分析工具尚未就绪。";
   }
   const ready = packageMode ? !!result?.summary && model :
@@ -986,18 +1125,17 @@ function renderStartButton(run = workspaceRun()) {
   const busy = state.runs.some(activeRun), runningHere = activeRun(run);
   button.hidden = runningHere || run?.status === "awaiting_rerun";
   button.disabled = busy || state.busy || !ready || !!blocker;
-  const trial = $("#request-parameter-trial");
-  trial.hidden = !packageMode || !result?.remote_rerun_available || button.hidden;
-  trial.disabled = button.disabled;
-  const hasRerun = packageMode && !!run?.remote_rerun?.after;
-  const hasReview = hasRerun || (run?.mode === "review" && run.status === "completed_review");
+  const hasReview = !!run?.remote_rerun?.after || (run?.mode === "review" && run.status === "completed_review");
   button.classList.toggle("primary", !hasReview || !review);
   button.classList.toggle("secondary", hasReview && review);
-  button.textContent = state.busy ? "正在启动…" : review ? (model || packageMode || sample?.pair ?
-    (hasRerun ? "复核首包" : hasReview ? "再次复核" : "启动模型复核") : "整理本地质控证据") :
+  button.textContent = state.busy ? "正在启动…" : packageMode ? (local ? "图文复核" : "模型复核") : review ? (model || sample?.pair ?
+    (hasReview ? "再次复核" : "启动模型复核") : "整理本地质控证据") :
     preset ? "运行预设" : model ? "开始分析并复核" : "开始分析";
-  note.textContent = blocker || (busy && !runningHere ? "工作台有任务正在运行。" : "");
-  $("#review-settings").hidden = !(packageMode && result?.summary && !result.review_issue && blocker);
+  note.textContent = blocker || (busy && !runningHere ? "工作台有任务正在运行。" :
+    local ? "使用已保存的实验资料和峰统计，在本机复核。" : "");
+  const settings = $("#review-settings");
+  settings.hidden = !(local || (packageMode && result?.summary && !result.review_issue && blocker));
+  settings.textContent = local ? "本地图文模型设置" : "去接入设置";
 }
 
 function modelAuthorized(sample = currentSample()) {
@@ -1214,10 +1352,12 @@ function renderSampleSelection() {
   const local = state.samples.map(item => `<option value="${escape(item.id)}">${escape(item.label)}${occurrences.get(item.id) > 1 ? "（本地）" : ""}</option>`);
   const packages = [...groups].map(([label, options]) => `<optgroup label="${escape(label)}">${options.join("")}</optgroup>`);
   const select = $("#sample-select");
-  select.innerHTML = packages.join("") + (local.length ? `<optgroup label="本地样本">${local.join("")}</optgroup>` : "") ||
-    '<option value="">暂无样本</option>';
-  select.value = chosen ? `${chosen.packageId}/${chosen.sampleId}` : currentSample()?.id || "";
-  select.disabled = !select.value;
+  const options = packages.join("") + (local.length ? `<optgroup label="本地样本">${local.join("")}</optgroup>` : "");
+  select.innerHTML = options ? '<option value="" disabled>请选择样本</option>' + options : '<option value="">暂无样本</option>';
+  const desired = chosen ? `${chosen.packageId}/${chosen.sampleId}` : currentSample()?.id || "";
+  select.value = desired;
+  if (select.selectedIndex < 0) select.value = "";
+  select.disabled = !options;
 }
 
 function evidenceTable(columns, rows) {
@@ -1259,7 +1399,7 @@ function renderPackageBasis(result, prefix) {
   return `<p>比较目标信号保留和 IgG 背景，判断是否保留候选峰或补充证据。</p>
     <dl class="workspace-facts evidence-settings">
       <div><dt>覆盖轨道</dt><dd>${escape(settings.normalization)} · ${count(settings.bin_bp)} bp</dd></div>
-      <div><dt>找峰参数</dt><dd>${settings.peak_mode === "narrow" ? "窄峰" : escape(settings.peak_mode)} · q = ${escape(settings.qvalue)}</dd></div>
+      <div><dt>找峰参数</dt><dd>${escape(peakModeLabel(settings.peak_mode))} · q = ${escape(settings.qvalue)}</dd></div>
       <div><dt>有效片段（目标 / IgG）</dt><dd>${count(baseline.target.fragments)} / ${count(baseline.igg.fragments)}</dd></div>
       <div><dt>Spike-in 片段（目标 / IgG）</dt><dd>${spikein ? `${count(spikein.target)} / ${count(spikein.igg)}` : "本次交付待确认"}</dd></div>
     </dl>
@@ -1318,7 +1458,8 @@ function renderWorkspaceContext(run) {
   node.hidden = $("#workspace-review").hidden = !sample;
   status.hidden = !!sample;
   if (!sample) {
-    status.textContent = selected ? state.workspaceData?.error || "正在核对交付包…" : "导入计算结果后，可选择样本开始复核。";
+    status.textContent = selected ? state.workspaceData?.error || "正在读取样本结果…" :
+      $("#sample-select").disabled ? "请先到「导入计算结果」连接超算并刷新同步。" : "请选择样本，查看计算结果和可用的复核操作。";
     return;
   }
   const selectedId = selected?.sampleId ?? sample.id;
@@ -1340,6 +1481,7 @@ function renderWorkspaceContext(run) {
     <div class="workspace-stage-heading"><h3>${escape(selectedId)}</h3>
       <div class="section-actions">${source}${selected ? sampleContextButton(selectedId, selected.packageId) : ""}</div></div>
     ${renderSampleFacts(facts)}</section>
+    ${selected ? renderIggPairing(sample, selected.packageId) : ""}
     <section class="workspace-stage" aria-labelledby="workspace-evidence-heading">
       <h3 id="workspace-evidence-heading">复核依据</h3>
       ${selected ? renderPackageBasis(sample, workspacePackagePath()) : renderLocalBasis(sample, baseline, review)}
@@ -1546,7 +1688,7 @@ function renderLibraryPackage(entry, data) {
       <a href="${prefix}/report" download>下载样本报告</a>
       ${result.issues?.length ? `<a href="#${route}">查看待核对项（${count(result.issues.length)}）</a>` : ""}
     </div>
-  </section>`;
+  </section>${renderIggPairing(result, entry.packageId)}`;
 }
 
 async function loadLibraryPackage(path) {
@@ -1570,7 +1712,8 @@ function workflowSamples() {
   }
   for (const row of state.packageTargets.filter(item => item.fromSupercomputer)) {
     const entry = rows.get(row.sampleId);
-    if (!entry?.packageId || latest.get(row.sampleId) === row.packageId) rows.set(row.sampleId, {...entry, ...row});
+    const preferred = latest.get(row.sampleId) || entry?.originals?.[0]?.packageId;
+    if (!entry?.packageId || preferred === row.packageId) rows.set(row.sampleId, {...entry, ...row});
   }
   return [...rows.values()].sort((a,b)=>Number(!!b.packageId)-Number(!!a.packageId) || a.sampleId.localeCompare(b.sampleId));
 }
@@ -1585,13 +1728,24 @@ function renderPendingSample(entry) {
   const {intent, submitting, error} = state.firstPass;
   const starting = intent === sampleId || submitting === sampleId;
   const busy = intent || submitting || state.runs.some(item => item.status === "remote_pending");
+  const peak = input?.peak_setting;
+  const issue = input?.issue || (!input && (entry.history_registered ?
+    "已登记历史 BAM。有配对 IgG 可一起计算，暂时没有也可以先算这个样本。" : "选择对照情况，核对超算上的输入文件。"));
   return `<section class="library-section" aria-labelledby="library-first-pass-heading">
     <div class="library-section-heading">
       <h3 id="library-first-pass-heading">初步生信处理</h3>
-      ${!activeRun(run) ? `<button class="button primary" type="button" data-first-pass="${escape(sampleId)}"
-        ${input?.can_start && !busy ? "" : "disabled"}>${starting ? "正在连接超算…" : "开始生信处理"}</button>` : ""}
+      <div class="run-actions">
+      ${peak && !activeRun(run) ? `<button class="button ${input.can_start ? "secondary" : "primary"}" type="button"
+        data-sample-context="/api/sample-context/${encodeURIComponent(sampleId)}" data-focus-peak aria-haspopup="dialog"
+        aria-controls="sample-context">核对计算设置</button>` : ""}
+      ${input?.can_start && !activeRun(run) ? `<button class="button primary" type="button" data-first-pass="${escape(sampleId)}"
+        ${busy ? "disabled" : ""}>${starting ? "正在连接超算…" : "开始生信处理"}</button>` : !input && !activeRun(run) ?
+          `<button class="button primary" type="button" data-register-first-pass="${escape(sampleId)}"
+            aria-haspopup="dialog" aria-controls="igg-pairing">核对并提交首算</button>` : ""}
+      </div>
     </div>
-    ${input?.issue ? `<p class="library-package-status">${escape(input.issue)}</p>` : ""}
+    ${issue ? `<p class="library-package-status">${escape(issue)}</p>` : ""}
+    ${peak?.mode ? `<p>已确认本次用<strong>${escape(peakModeLabel(peak.mode))}</strong>找峰。</p>` : ""}
     ${error?.sampleId === sampleId ? `<p class="inline-error" role="alert">${escape(error.message)}</p>` : ""}
     ${run ? `<div class="library-package-status">${renderRemoteProgress(run)}</div>
       <a href="#history/${escape(run.id)}">查看作业</a>` : ""}
@@ -1608,7 +1762,7 @@ function renderSamples() {
   const selection = state.librarySelection;
   if (!selection) {
     content.innerHTML = `<div class="empty-state"><h2>暂无超算样本</h2><p>${escape(
-      state.firstPass.configError || "登记超算样本或同步交付后，会在这里显示。")}</p></div>`;
+      state.firstPass.configError || "同步交付后，样本会显示在这里。")}</p><a href="#result-packages">连接并同步</a></div>`;
     state.libraryMarkup = "";
     return;
   }
@@ -1640,15 +1794,18 @@ function renderSamples() {
   const originals=(entry.originals||[]).slice().sort((a,b)=>Number(b.packageId===packageId)-Number(a.packageId===packageId));
   const versions=entry.reruns || [];
   const comparison=v=>`<div class="library-section-heading"><p>q ${escape(v.before.qvalue)} → ${escape(v.after.qvalue)} · Slurm ${escape(v.job)}${v.packageId===packageId ? "" : ` · <a href="#${resultPackageRoute(v.packageId,sampleId)}">对应原始版本</a>`}</p>
-    ${state.runs.some(r=>r.id===v.id && runRerunRoute(r)) ? `<a class="text-button" href="#rerun-results/${escape(v.id)}">查看轨道与复评</a>` : ""}</div>${renderRerunMetrics(v.before,v.after)}`;
+    ${state.runs.some(r=>r.id===v.id && runRerunRoute(r)) ? `<a class="text-button" href="#rerun-results/${escape(v.id)}">查看轨道与复评</a>` : ""}</div>${renderRerunMetrics(v.before,v.after)}
+    ${v.hasDownstream ? rerunDownstream(v.id) : ""}`;
   const reruns=versions.length ? `<section class="library-section"><h3>重跑前后对比</h3>${comparison(versions[0])}${historical(versions,comparison)}</section>` :
     rerun ? `<section class="library-section"><a href="#${rerun}">查看重跑前后对比</a></section>` : "";
   const entryName = row => row.sample?.label || row.sampleId;
   const list = `<nav class="library-index" aria-label="样本列表"><ul>${entries.map(row => {
     const current = firstPassRun(row.sampleId);
-    const status = row.role==="igg" ? "IgG 对照" : row.packageId ? "原始交付" : activeRun(current) ? "首算进行中" : state.catalog.pairs.some(([v])=>v.ids.includes(row.sampleId)) ? "已有比较" : "已登记";
+    const status = row.role === "igg" ? "IgG 对照" : row.packageId ? "原始交付" : activeRun(current) ? "首算进行中" :
+      row.input?.can_start ? "可开始处理" : row.input?.issue ? "待核对计算设置" : "待登记首算";
+    const compared = !row.packageId && state.catalog.pairs.some(([v]) => v.ids.includes(row.sampleId));
     return `<li><a href="#${sampleLibraryRoute(row.sampleId)}" data-library-entry ${row.sampleId === sampleId ? 'aria-current="page"' : ""}>
-      <strong>${escape(entryName(row))}</strong><small>${status}${row.verification?.confirmed.includes("biological_replicates") ? " · 分组已核对":""}</small></a></li>`;
+      <strong>${escape(entryName(row))}</strong><small>${status}${compared ? " · 已有比较" : ""}${row.verification?.confirmed.includes("biological_replicates") ? " · 分组已核对":""}</small></a></li>`;
   }).join("")}</ul></nav>`;
   const picker = entries.length ? `<div class="library-picker"><label for="library-sample-picker">选择样本</label>
     <select id="library-sample-picker">${entries.some(row => row.sampleId === sampleId) ? "" : '<option value="" selected disabled>请选择样本</option>'}
@@ -1666,16 +1823,19 @@ function renderSamples() {
   for(const v of entry.controls||[]) controls.set(v.sampleId,[...(controls.get(v.sampleId)||[]),v]);
   const detail = packageId ? renderLibraryPackage(entry, data)+historical(originals,originalLink) : entry.role==="igg" ?
     `<section class="library-section"><h3>配对目标的交付</h3>${controls.size ? [...controls.values()].map(v=>originalLink(v[0])+historical(v,originalLink)).join(""):"待同步"}</section>` :
-    entry.input ? renderPendingSample(entry) : sample ? renderLocalSample(sample) : "<p>单样本原始交付待同步。</p>";
+    sample ? renderLocalSample(sample) : renderPendingSample(entry);
   const unmapped=state.catalog.unmapped.map(x=>escape(x.alias)).join("、");
   const checked=entries.filter(r=>r.verification?.confirmed.includes("biological_replicates")).length;
-  const html = `<p class="library-tally">${entries.length} 份已登记样本 · ${entries.filter(r=>r.packageId).length} 份有原始交付${unmapped ? ` · 另有 ${unmapped} 待定位测序文件` : ""}
-    ${checked ? ` · <a href="/api/library/confirmations" download>导出已核对分组（${checked}）</a>` : ""}</p><div class="library-layout">${list}${picker}<div class="library-sample">
+  const delivered = entries.filter(r => r.packageId).length;
+  const html = `<p class="library-tally">${entries.length} 份已登记样本 · ${delivered} 份已同步原始交付${unmapped ? ` · 另有 ${unmapped} 待定位测序文件` : ""}
+    ${checked ? ` · <a href="/api/library/confirmations" download>导出已核对分组（${checked}）</a>` : ""}</p>
+    ${delivered ? "" : '<p>已有计算结果可从超算导入。<a href="#result-packages">连接并同步</a></p>'}
+    <div class="library-layout">${list}${picker}<div class="library-sample">
     <header class="sample-heading library-sample-heading">
       <div class="library-section-heading">
         <div><h2>${escape(entryName(entry))}</h2>${source ? `<p>${source}</p>` : ""}</div>
         <div class="section-actions">
-          ${result?.summary || sample ? `<a class="button ${rerun ? "secondary" : "primary"}" href="#${workspaceRoute(sampleId, packageId)}">在工作台复核</a>` : ""}
+          ${packageId || sample ? `<a class="button ${rerun ? "secondary" : "primary"}" href="#${workspaceRoute(sampleId, packageId)}">${result?.summary || sample ? "在工作台复核" : "在工作台查看"}</a>` : ""}
         </div>
       </div>
       ${facts.length ? renderSampleFacts(facts) : ""}${sheet}
@@ -1712,6 +1872,9 @@ function showSampleContextStatus(message, failed = false) {
 }
 
 function fillSampleContext(data) {
+  const peak = data.first_pass_input?.peak_setting;
+  $("#first-pass-peak-field").hidden = !peak;
+  $("#first-pass-peak-mode").value = peak?.mode || "";
   const suggestion=suggestionFor([data.sample_id]);
   $("#context-suggestion").hidden=!suggestion;
   $("#context-suggestion").textContent=suggestion?.note||"";
@@ -1738,6 +1901,14 @@ function fillSampleContext(data) {
   renderSampleContextImages();
 }
 
+function sampleContextReviewMode() {
+  const hasText = Array.from(sampleContextFields.querySelectorAll(".sample-context-fields [name]"))
+    .some(field => field.value.trim());
+  const local = sampleContextDraft.local_review_supported && (hasText || sampleContextDraft.images?.length > 0);
+  $("#sample-context-local-review").hidden = !local;
+  sampleContextReview.textContent = local ? "保存并图文复核" : "保存并复核";
+}
+
 function renderSampleContextImages() {
   const base = sampleContextForm.dataset.path;
   sampleContextImages.innerHTML = sampleContextDraft.images.map((image, index) => {
@@ -1748,6 +1919,7 @@ function renderSampleContextImages() {
       <figcaption><span>${name}</span><button class="text-button" type="button" data-remove-context-image="${index}" aria-label="移除 ${name}">移除</button></figcaption>
     </figure>`;
   }).join("");
+  sampleContextReviewMode();
 }
 
 function lockSampleContext(busy) {
@@ -1805,23 +1977,34 @@ const fieldConfirmations = {target: "target_antibody", antibody: "target_antibod
   group: "biological_replicates", cell_type: "biological_replicates",
   condition: "biological_replicates", biological_replicate: "biological_replicates"};
 sampleContextFields.addEventListener("input", event => {
+  sampleContextReviewMode();
   const key = fieldConfirmations[event.target.name];
   if (key) sampleContextFields.querySelector(`input[name="confirmed"][value="${key}"]`).checked = false;
+  if (["target", "antibody"].includes(event.target.name) && sampleContextDraft.first_pass_input?.peak_setting) {
+    $("#first-pass-peak-mode").value = "";
+    showSampleContextStatus("靶点或抗体已调整，请重新选择本次找峰模式。");
+  }
 });
 
 function updateContextCard(data) {
+  if (data.first_pass_input) {
+    state.firstPass.inputs = state.firstPass.inputs.map(input => input.sample_id === data.sample_id ? data.first_pass_input : input);
+    if (state.firstPass.error?.sampleId === data.sample_id) state.firstPass.error = null;
+  }
   const path = data.review_path?.replace(/\/review$/, "");
   const row=state.catalog.samples.find(r=>r.sampleId===data.sample_id);
   if(row) row.verification=data;
-  const verification = {revision: data.revision, confirmed: data.confirmed, updated_at: data.updated_at};
+  const verification = {revision: data.revision, confirmed: data.confirmed, updated_at: data.updated_at,
+    has_supplement: Object.keys(data.values).length > 0 || data.images.length > 0};
   for (const cached of [state.libraryData, state.workspaceData]) {
     if (path && cached?.path === path && cached.result) cached.result.experiment_verification = verification;
   }
   if (!$("#view-samples").hidden) renderSamples();
   if (!$("#gaps-panel").hidden) renderGaps();
+  renderStartButton();
 }
 
-async function openSampleContext(path) {
+async function openSampleContext(path, focusPeak = false) {
   const request = ++sampleContextRequest;
   sampleContextForm.dataset.path = path;
   fillSampleContext({});
@@ -1834,6 +2017,7 @@ async function openSampleContext(path) {
     if (request !== sampleContextRequest || !sampleContextDialog.open) return;
     fillSampleContext(data);
     lockSampleContext(false);
+    if (focusPeak && data.first_pass_input?.peak_setting) $("#first-pass-peak-mode").focus();
     showSampleContextStatus(data.updated_at ? `上次保存 ${stamp(data.updated_at)}` : "");
   } catch (error) {
     if (request === sampleContextRequest && sampleContextDialog.open) showSampleContextStatus(error.message, true);
@@ -1857,6 +2041,8 @@ sampleContextForm.addEventListener("submit", async event => {
     keep_images: images.filter(image => image.id).map(image => image.id),
     new_images: images.filter(image => !image.id).map(image => ({name: image.name, base64: image.base64})),
   };
+  const peak = sampleContextDraft.first_pass_input?.peak_setting;
+  if (peak) payload.peak_setting = {basis: peak.basis, mode: $("#first-pass-peak-mode").value};
   let saved = false;
   lockSampleContext(true);
   showSampleContextStatus("正在保存…");
@@ -1866,14 +2052,22 @@ sampleContextForm.addEventListener("submit", async event => {
     fillSampleContext(data);
     updateContextCard(data);
     if (reviewAfter && data.review_path) {
-      showSampleContextStatus("已保存，正在发起复核…");
-      const run = await api(data.review_path, {method: "POST", body: JSON.stringify({context_revision: data.revision})});
+      const review_supplement = data.local_review_supported &&
+        (Object.keys(data.values).length > 0 || data.images.length > 0);
+      showSampleContextStatus(review_supplement ? "已保存，正在发起本地图文复核…" : "已保存，正在发起复核…");
+      const run = await api(data.review_path, {method: "POST", body: JSON.stringify({
+        context_revision: data.revision, review_supplement,
+      })});
       state.runs = [run, ...state.runs.filter(item => item.id !== run.id)];
       sampleContextDialog.close();
       go(`history/${run.id}`);
       schedulePoll();
+    } else if (peak && data.first_pass_input?.can_start && data.first_pass_input.peak_setting?.mode) {
+      sampleContextDialog.close();
+      document.querySelector(`[data-first-pass="${CSS.escape(data.sample_id)}"]`)?.focus();
+      toast("找峰设置已保存，可以开始生信处理。");
     } else {
-      showSampleContextStatus("已保存到本机。");
+      showSampleContextStatus(peak ? "已保存。" + (data.first_pass_input?.issue || "") : "已保存到本机。");
     }
   } catch (error) {
     showSampleContextStatus((saved ? "核对已保存。" : "") + error.message, true);
@@ -1901,7 +2095,7 @@ function renderRemoteProgress(run) {
     const remote = run.remote_fastq;
     if (remote.reused_delivery) return renderPhaseProgress("现有交付核验", 1, 1, run.message);
     const done = remote.stages_complete ?? (run.result_package ? 5 : Number(!!remote.job_id));
-    return renderPhaseProgress("超算首算进度", done, 5, run.message, current);
+    return renderPhaseProgress(remote.plan.pairing_id ? "配对 IgG 计算进度" : "超算首算进度", done, 5, run.message, current);
   }
   const remote = run.remote_rerun;
   if (!remote) return "";
@@ -2103,6 +2297,7 @@ function renderReviewAdvice(review, open, title = "模型建议") {
   return `<section class="workspace-advice"><h4>${title}</h4>
     <p class="workspace-verdict">${escape(decisionLabel(decision))}</p>
     <p>${escape(modelText(decision.reason))}</p>
+    ${renderSupplementEvidence(review.reassessment || review.answer)}
     ${corrected ? "<p>此历史记录的 IgG 待补提示已核对。该样本无匹配 IgG。</p>" : ""}
     ${missing.length ? `<p><strong>${corrected ? "模型原回复列出的待确认项" : "待确认"}</strong> ${escape(missing.join("、"))}</p>` : ""}
     ${assessment || used.length || initial ? `<details class="workspace-disclosure" data-detail="advice" ${open.includes("advice") ? "open" : ""}>
@@ -2111,6 +2306,17 @@ function renderReviewAdvice(review, open, title = "模型建议") {
       ${assessment ? `<p>${escape(modelText(assessment))}</p>` : ""}
       ${used.length ? `<p><strong>引用依据</strong> ${escape(used.join("、"))}</p>` : ""}</details>` : ""}
   </section>`;
+}
+
+function renderSupplementEvidence(answer) {
+  const supplement = answer?.supplement;
+  if (!supplement) return "";
+  return `<div class="local-review-evidence">
+    <p><strong>本地图文复核</strong> · 补录 ${count(supplement.text_fields)} 项 · 图片 ${count(supplement.images.length)} 张</p>
+    <p>${escape(supplement.effect)}</p>
+    ${supplement.images.length ? `<details class="workspace-disclosure"><summary>查看模型读到的图片内容</summary>
+      <ol>${supplement.images.map(line => `<li>${escape(line)}</li>`).join("")}</ol></details>` : ""}
+  </div>`;
 }
 
 function renderRerunAdvice(run) {
@@ -2136,7 +2342,8 @@ function renderRerunAdvice(run) {
         ${decision ? `<p class="workspace-verdict">${escape(label || decisionLabel(decision))}</p>
           ${summary ? `<p>${escape(summary)}</p>` : ""}
           ${reason && reason !== summary ? `<details class="workspace-disclosure"><summary>查看模型原始理由</summary>
-            <p>${escape(reason)}</p></details>` : ""}` : `<p>${escape(empty)}</p>`}
+            <p>${escape(reason)}</p></details>` : ""}
+          ${renderSupplementEvidence(title === "重跑后的复评" ? review.reassessment : review.answer)}` : `<p>${escape(empty)}</p>`}
         ${title === "重跑后的复评" ? renderReassessmentRetry(run) : ""}</section>`;
     }).join("")}</div>
   </section>`;
@@ -2506,9 +2713,11 @@ function renderRun() {
     const open = content.dataset.runId === run.id && content.querySelector('details[data-detail="review-events"]')?.open;
     content.dataset.runId = run.id;
     content.innerHTML = `<div class="run-topline"><h3>${escape(run.name)}</h3>
-      <p>${escape(run.sample_id)} · 匹配 IgG ${escape(plan.control)}${job ? " · Slurm " + escape(job) : ""}</p></div>
+      <p>${escape(run.sample_id)} · ${plan.control ? "匹配 IgG " + escape(plan.control) : "单样本，待补配对 IgG"}${job ? " · Slurm " + escape(job) : ""}</p></div>
       ${renderRemoteProgress(run)}
-      ${run.result_package ? `<a class="button primary" href="#${sampleLibraryRoute(run.sample_id, run.result_package)}">打开样本结果</a>` : ""}
+      ${run.result_package ? plan.pairing_id ?
+        `<a class="button primary" href="#${workspaceRoute(run.sample_id, run.result_package)}">打开配对结果并复核</a>` :
+        `<a class="button primary" href="#${sampleLibraryRoute(run.sample_id, run.result_package)}">打开样本结果</a>` : ""}
       ${reviewEvents(run, open ? ["review-events"] : [])}`;
     return;
   }
@@ -2584,6 +2793,8 @@ function renderSettings() {
 
 async function refreshRuns() {
   const data = await api("/api/runs");
+  const visible = visibleReviewId();
+  const previous = state.runs.find(run => run.id === visible);
   const watched = $("#public-run-status");
   if (location.hash==="#public-study" && watched) {
     const current = data.runs.find(r => r.id === watched.dataset.id);
@@ -2603,7 +2814,7 @@ async function refreshRuns() {
   const returned = state.runs.find(run => (run.remote_fastq || run.remote_comparison) && run.result_package &&
     !state.packageTargets.some(target => target.packageId === run.result_package) && !state.catalog.pairs.flat().some(v=>v.packageId===run.result_package)) || state.runs.some(run=>run.remote_rerun?.after && !state.catalog.samples.some(s=>s.reruns.some(v=>v.id===run.id)));
   if (returned) {
-    state.packageTargets = await loadPackageTargets().catch(() => state.packageTargets);
+    await loadPackageTargets().catch(() => {});
     renderSampleSelection();
   }
   if (!$("#comparison-panel").hidden) renderComparisons();
@@ -2612,6 +2823,7 @@ async function refreshRuns() {
   renderHistory();
   renderVisibleRerunAdvice();
   if (!$("#view-samples").hidden) renderSamples();
+  openReturnedComparison(previous, data.runs.find(run => run.id === visible));
   schedulePoll();
 }
 
@@ -2626,24 +2838,25 @@ function schedulePoll() {
 
 async function load() {
   try {
-    const [samples, setup, runs, packageTargets, firstPass] = await Promise.all([
-      api("/api/samples"), api("/api/health"), api("/api/runs"), loadPackageTargets().catch(() => []),
+    const [samples, setup, runs, firstPass] = await Promise.all([
+      api("/api/samples"), api("/api/health"), api("/api/runs"),
       api("/api/supercomputer-results/fastq").catch(error => ({inputs: [], error: error.message})),
+      loadPackageTargets().catch(() => {}),
     ]);
     $(".app-error")?.remove();
     state.samples = samples.samples;
     state.setup = setup;
     state.runs = runs.runs;
-    state.packageTargets = packageTargets;
     state.firstPass.inputs = firstPass.inputs || [];
     state.firstPass.configError = firstPass.error || "";
-    if (!location.hash && state.catalog.source && !packageTargets.length) history.replaceState(null,"","#samples");
+    if (!location.hash && state.catalog.source && !state.packageTargets.length) history.replaceState(null,"","#samples");
     state.libraryData = null;
     state.archivedRunIds = new Set(runs.archived_run_ids);
     if (!state.samples.some((sample) => sample.id === state.selected)) state.selected = state.samples[0]?.id || null;
     state.currentRun = state.runs.find(run => run.id === state.currentRun?.id) || null;
     renderHistory(); renderSettings();
     showView(location.hash.slice(1));
+    if (!sshPanelVisible()) loadSupercomputerSync();
     schedulePoll();
   } catch (error) {
     if (!$(".app-error")) $("#main-content").insertAdjacentHTML("afterbegin", `<div class="app-error" role="alert"><strong>本地服务暂时没有响应</strong><p>${escape(error.message)}</p><button class="button secondary" data-retry>重新读取</button></div>`);
@@ -2786,8 +2999,13 @@ $("#task-form").addEventListener("submit", async (event) => {
     const mode = $("#run-mode").value;
     const name = $("#task-name");
     let run;
-    if (path) run = await api(path + (event.submitter?.id === "request-parameter-trial" ? "/rerun-proposal" : "/review"),
-      {method: "POST", body: "{}"});
+    if (path) {
+      const result = state.workspaceData?.result;
+      const verification = result?.experiment_verification;
+      const local = result?.local_review_supported && verification?.has_supplement;
+      const payload = local ? {context_revision: verification.revision, review_supplement: true} : {};
+      run = await api(path + "/review", {method: "POST", body: JSON.stringify(payload)});
+    }
     else {
       const payload = {sample_id: sampleId, name: name.disabled ? taskNames[mode] : name.value, mode};
       if (mode === "pipeline") Object.assign(payload, {source: "fastq", model_review: true});
@@ -2816,6 +3034,110 @@ $("#task-form").addEventListener("submit", async (event) => {
   }
 });
 
+const iggPairing = $("#igg-pairing");
+const iggForm = $("#igg-pairing-form");
+const iggFields = $("#igg-pairing-fields");
+let checkedIggPairing = "";
+
+function renderIggPairingControls() {
+  const checked = !!checkedIggPairing, busy = iggFields.disabled;
+  const registration = iggPairing.dataset.mode === "first-pass";
+  const mode = registration ? iggForm.elements.mode.value : "paired";
+  const paired = mode === "paired", single = mode === "single";
+  $("#first-pass-options").hidden = !registration;
+  $("#igg-inputs").hidden = $("#igg-files-help").hidden = !paired;
+  iggForm.elements.control_id.disabled = iggForm.elements.directory.disabled = !paired;
+  const needsHistory = registration && single && iggPairing.dataset.history !== "true";
+  $("#first-pass-history").hidden = !needsHistory;
+  iggForm.elements.history.required = needsHistory;
+  $("#first-pass-data").hidden = !registration || !mode;
+  $("#first-pass-help").hidden = !registration || !mode;
+  $("#first-pass-help").textContent = single ? "复用目标的历史 BAM。算完可查看单样本原始交付，以后可以补 IgG。" :
+    "用目标和已确认配对的 IgG 双端读段首算，算完可在样本下查看配对结果。";
+  $("#input-confirmation-label").textContent = !registration ? "我已按实验记录确认，这是该目标样本的配对 IgG。" :
+    paired ? "我已确认样本批次、IgG 配对和本次找峰设置。" : "我已确认样本批次和找峰设置，先做无 IgG 的单样本计算。";
+  $("#igg-pairing-submit").textContent = registration ? "确认并提交超算" : "确认配对并提交超算";
+  $("#igg-pairing-confirmation").hidden = !checked;
+  $("#igg-pairing-connect").hidden = busy || checked || state.ssh.connection === "connected";
+  $("#igg-pairing-close").disabled = busy;
+  $("#igg-pairing-check").hidden = checked;
+  $("#igg-pairing-check").disabled = busy || !mode;
+  $("#igg-pairing-submit").hidden = !checked;
+  $("#igg-pairing-submit").disabled = busy || !checked || !iggForm.elements.confirmed.checked;
+}
+
+function clearIggPairingCheck() {
+  checkedIggPairing = "";
+  iggForm.elements.confirmed.checked = false;
+  $("#first-pass-preview").hidden = true;
+  $("#first-pass-preview").replaceChildren();
+  $("#igg-pairing-status").textContent = "";
+  $("#igg-pairing-status").className = "";
+}
+
+$("#igg-pairing-close").onclick = () => iggPairing.close();
+$("#igg-pairing-connect").onclick = () => iggPairing.close();
+iggPairing.addEventListener("cancel", event => {
+  if (iggFields.disabled) event.preventDefault();
+});
+iggForm.addEventListener("input", event => {
+  if (event.target.name !== "confirmed") clearIggPairingCheck();
+  renderIggPairingControls();
+});
+iggForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (iggFields.disabled) return;
+  const submit = event.submitter?.id === "igg-pairing-submit";
+  if (submit && (!checkedIggPairing || !iggForm.elements.confirmed.checked)) return;
+  const registration = iggPairing.dataset.mode === "first-pass";
+  const mode = iggForm.elements.mode.value;
+  if (registration && !mode) return;
+  const payload = !registration || mode === "paired" ?
+    {control_id: iggForm.elements.control_id.value.trim(), directory: iggForm.elements.directory.value.trim()} :
+    {history: iggPairing.dataset.history === "true" ? "" : iggForm.elements.history.value.trim()};
+  if (registration) Object.assign(payload, {mode, data: iggForm.elements.data.value.trim()});
+  if (submit) Object.assign(payload, {confirmed: true, [registration ? "registration_id" : "pairing_id"]: checkedIggPairing});
+  const status = $("#igg-pairing-status");
+  status.className = "";
+  status.textContent = submit ? "正在登记超算任务…" : "正在核对超算上的输入文件…";
+  iggFields.disabled = true;
+  renderIggPairingControls();
+  try {
+    const reply = await api(iggPairing.dataset.path + (submit ? "" : "/check"),
+      {method: "POST", body: JSON.stringify(payload)});
+    if (submit) {
+      state.runs = [reply, ...state.runs.filter(item => item.id !== reply.id)];
+      iggPairing.close();
+      if (reply.result_package) {
+        await loadPackageTargets();
+        renderSampleSelection();
+      }
+      go("history/" + reply.id);
+      schedulePoll();
+    } else {
+      checkedIggPairing = registration ? reply.registration_id : reply.pairing_id;
+      if (registration) {
+        const preview = $("#first-pass-preview");
+        preview.hidden = false;
+        preview.innerHTML = `<p><strong>${escape(reply.target)}</strong> · ${escape(reply.batch)}</p>
+          <p>${reply.control ? "配对 IgG " + escape(reply.control) : "单样本，使用已有 BAM"} · 团队找峰设置为 MACS3 窄峰，q = 0.05</p>
+          <details><summary>查看已核对的超算位置</summary><p>目标 FASTQ · ${escape(reply.data)}</p>
+            <p>${reply.bam ? "目标 BAM · " + escape(reply.bam) : "IgG FASTQ · " + escape(reply.control_data)}</p></details>`;
+      }
+      status.textContent = registration ? "输入文件已核对。确认以上信息后即可提交。" : "已核对文件清单。按实验记录确认配对后，可以提交超算。";
+    }
+  } catch (error) {
+    clearIggPairingCheck();
+    status.textContent = error.message;
+    status.className = "inline-error";
+    if (registration && error.message.includes("填入")) $("#first-pass-data").open = true;
+  } finally {
+    iggFields.disabled = false;
+    renderIggPairingControls();
+    if (iggPairing.open && checkedIggPairing) iggForm.elements.confirmed.focus();
+  }
+});
+
 document.addEventListener("submit", async (event) => {
   const form = event.target.closest("form[data-peak-comparison]");
   if (!form) return;
@@ -2841,6 +3163,30 @@ document.addEventListener("submit", async (event) => {
 });
 
 document.addEventListener("click", async (event) => {
+  const registration = event.target.closest("[data-register-first-pass]");
+  const igg = event.target.closest("[data-igg-pairing]");
+  if (igg || registration) {
+    if (iggPairing.open) return;
+    const sample = registration?.dataset.registerFirstPass || igg.dataset.sample;
+    const row = state.catalog.samples.find(item => item.sampleId === sample);
+    const path = registration ? "/api/library/" + encodeURIComponent(sample) + "/first-pass" : igg.dataset.iggPairing + "/igg-pairing";
+    if (iggPairing.dataset.path !== path) {
+      iggForm.reset();
+      $("#first-pass-data").open = false;
+    }
+    iggPairing.dataset.path = path;
+    iggPairing.dataset.mode = registration ? "first-pass" : "add-igg";
+    iggPairing.dataset.history = String(!!row?.history_registered);
+    $("#igg-pairing-title").textContent = registration ? "核对并提交首算" : "补充配对 IgG";
+    $("#igg-pairing-target").textContent = [sample, registration && row?.profile?.batch].filter(Boolean).join(" · ");
+    clearIggPairingCheck();
+    renderIggPairingControls();
+    iggPairing.showModal();
+    if (registration) iggForm.querySelector('input[name="mode"]:checked, input[name="mode"]').focus();
+    await loadSupercomputerConnection();
+    if (iggPairing.open && iggPairing.dataset.path === path) renderIggPairingControls();
+    return;
+  }
   const region = event.target.closest("[data-explore-region]");
   if (region) {
     const section = $("#exploration-tracks");
@@ -2872,23 +3218,24 @@ document.addEventListener("click", async (event) => {
   const navigation = event.target.closest("[data-view], [data-go]");
   if (navigation) return go(navigation.dataset.view || navigation.dataset.go);
   const context = event.target.closest("[data-sample-context]");
-  if (context) return openSampleContext(context.dataset.sampleContext);
+  if (context) return openSampleContext(context.dataset.sampleContext, context.hasAttribute("data-focus-peak"));
   const firstPass = event.target.closest("[data-first-pass]");
   if (firstPass) return requestFirstPass(firstPass.dataset.firstPass);
   if (event.target.closest("#refresh-result-packages")) {
     state.workspaceData = null;
     state.libraryData = null;
-    loadPackageTargets().then(targets => {state.packageTargets = targets; renderSampleSelection();}).catch(() => {});
     return showView(location.hash.slice(1));
   }
-  if (event.target.closest("#sync-supercomputer-results")) return syncSupercomputerResults();
-  const downstream = event.target.closest("[data-package-downstream]");
+  if (event.target.closest("#sync-supercomputer-results")) return loadSupercomputerSync(true);
+  const downstream = event.target.closest("[data-package-downstream], [data-rerun-downstream]");
   if (downstream) {
     const content = document.getElementById(downstream.getAttribute("aria-controls"));
     downstream.disabled = true;
     content.textContent = "正在检查下游产物…";
     try {
-      const {results} = await api(`${downstream.dataset.packageDownstream}/downstream`);
+      const path = downstream.dataset.rerunDownstream ? `/api/rerun-downstream/${downstream.dataset.rerunDownstream}` :
+        `${downstream.dataset.packageDownstream}/downstream`;
+      const {results} = await api(path);
       content.innerHTML = renderDownstreamResults(results);
       showMotifResults(content.querySelector("[data-motif-results]"), results.find(item => item.kind === "motif_enrichment")?.motif);
       downstream.textContent = "刷新下游结果";
@@ -2986,10 +3333,12 @@ document.addEventListener("click", async (event) => {
         state.currentRun = updated;
         go(`history/${updated.id}`);
       } else {
+        const previous = state.runs.find(run => run.id === id);
         showProgress = updated.paired_rerun_accepted && activeRun(updated);
         state.runs = state.runs.map(run => run.id === id ? updated : run);
         if (state.currentRun?.id === id || (retry && !$("#view-workspace").hidden)) state.currentRun = updated;
         if (state.historyRunId === id) state.historyRun = updated;
+        if (action === "decide-remote-rerun") openReturnedComparison(previous, updated);
       }
       renderHistory();
       if (!$("#view-samples").hidden) renderSamples();
@@ -3065,6 +3414,34 @@ async function refreshModelSetup() {
   if (path) await loadWorkspacePackage(path);
   renderMode(); renderSettings();
 }
+
+async function loadLocalVision(download = false) {
+  const request = ++localVisionRequest;
+  clearTimeout(localVisionTimer);
+  const status = $("#local-vision-status"), message = $("#local-vision-message");
+  const submit = $("#local-vision-download"), refresh = $("#local-vision-refresh");
+  submit.disabled = refresh.disabled = true;
+  try {
+    const info = await api(download ? "/api/local-vision/download" : "/api/local-vision",
+      download ? {method: "POST", body: "{}"} : undefined);
+    if (request !== localVisionRequest) return;
+    const downloading = info.phase === "downloading", ready = info.connection === "ready";
+    status.textContent = ready ? "可图文复核" : downloading ? "正在下载" : info.connection === "missing" ?
+      "等待下载" : "请打开 Ollama";
+    submit.hidden = ready;
+    submit.disabled = downloading || info.connection !== "missing";
+    message.textContent = ready ? "返回样本，补充资料后点「保存并图文复核」。" : downloading ?
+      "首次下载需要几分钟，保持 Ollama 和网络连接。" : info.error || "";
+    if (downloading && !ready && !$("#view-settings").hidden) localVisionTimer = setTimeout(loadLocalVision, 2000);
+  } catch (error) {
+    if (request === localVisionRequest) message.textContent = error.message;
+  } finally {
+    if (request === localVisionRequest) refresh.disabled = false;
+  }
+}
+
+$("#local-vision-refresh").onclick = () => loadLocalVision();
+$("#local-vision-download").onclick = () => loadLocalVision(true);
 
 async function testModel(key) {
   if (state.testingModel) return;
@@ -3427,7 +3804,7 @@ function differentialForm(data) {
       <label class="difference-confirm"><input type="checkbox" name="confirm" required>我已核对所选样本的组别、独立来源、实验条件和批次，并确认使用统一窄峰口径。</label>
       <button class="button primary" type="submit" disabled>确认并提交超算</button>
     </form>` : '<p>先同步样本交付包或在团队配置中登记历史 BAM。</p>'}</section>
-    <div class="library-files"><a href="#public-study">查看公开验收</a><a href="#validation">查看模拟验收</a></div><p class="difference-error inline-error" role="alert"></p>`;
+    <p class="difference-error inline-error" role="alert"></p>`;
 }
 
 function publicForm(data) {

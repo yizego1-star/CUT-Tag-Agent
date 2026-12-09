@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from copy import copy
@@ -13,6 +14,7 @@ from urllib.request import Request, urlopen
 
 from cuttag_web import hospital_pair_review as review
 from cuttag_web import supercomputer_rerun as cluster
+from cuttag_web.local_vision import LocalVision
 from cuttag_web.model import ModelClient
 from cuttag_web.pipeline import sha256
 from cuttag_web.result_packages import ResultPackage
@@ -22,6 +24,7 @@ from cuttag_web.supercomputer_files import REMOTE_INDEX, RemoteDirectory
 from cuttag_web.supercomputer_results import CONFIG, receive_results
 from cuttag_web.supercomputer_ssh import SSH_SETTINGS
 from test_supercomputer_results import DisplaySource
+from tools import slurm_peak_worker
 from tools.slurm_fastq_worker import prepare_bam_source
 
 
@@ -90,6 +93,18 @@ class SlurmRerunTest(unittest.TestCase):
         config.write_text(json.dumps(contents))
         with self.assertRaisesRegex(ValueError, '独立'):
             cluster.profile(self.root)
+
+    def test_downstream_exposes_team_homer_helpers_to_subprocesses(self):
+        job = self.root / self.id
+        job.mkdir()
+        project = self.root / 'team/analysis'
+        env = project / 'software/envs/analysis'
+        with patch.dict(os.environ, {'PATH': os.defpath}), \
+                patch.object(slurm_peak_worker, 'annotate', return_value={'status': 'ready', 'rows': 1}), \
+                patch.object(slurm_peak_worker, 'enrich_motifs', return_value={'status': 'ready', 'rows': 1}) as motif:
+            slurm_peak_worker.downstream(job, env, project / 'results', {}, 1)
+        variables = motif.call_args.args[4]
+        self.assertEqual(variables['PATH'].split(os.pathsep)[0], str(env / 'bin'))
 
     def test_legacy_clean_reads_are_linked_under_the_job_only(self):
         data = self.root / 'libraries/delivery'
@@ -224,6 +239,126 @@ class SlurmRerunTest(unittest.TestCase):
         self.assertEqual([request['max_tokens'] for request in requests], [4800, 7200])
         self.assertEqual([json.loads(request['messages'][1]['content']) for request in requests], [payload, payload])
 
+    def test_saved_note_and_image_feed_local_review_without_external_permission(self):
+        path = self.work.sample_context('test-target', self.package.id)
+        image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aPuoAAAAASUVORK5CYII='
+        saved = self.work.sample_context('test-target', self.package.id, {
+            'revision': path['revision'], 'values': {'notes': '图像仅用于测试'},
+            'confirmed': [], 'keep_images': [], 'new_images': [{'name': 'test.png', 'base64': image}],
+        })
+        local_requests = []
+        stat = {'action': 'keep', 'qvalue': None, 'bin_size': None, 'assessment': '核对后保留',
+                'reason': '测试图不用于科学判断', 'evidence_used': ['baseline', 'comparison'],
+                'missing_information': [], 'supplement_effect': '已读补录，测试图不作为真实轨道。'}
+
+        def respond(request, *, timeout):
+            self.assertTrue(request.full_url.startswith('http://127.0.0.1:11434/'))
+            body = json.loads(request.data)
+            if request.full_url.endswith('/api/show'):
+                result = {'capabilities': ['vision'], 'details': {'format': 'gguf'}}
+            else:
+                local_requests.append(body)
+                visible = {'visible_text': '图像测试码', 'description': '测试用图片'}
+                result = {'message': {'content': json.dumps(visible if len(local_requests) == 1 else stat)}}
+            return BytesIO(json.dumps(result).encode())
+
+        def deny_external(*_args, **_kwargs):
+            raise AssertionError('补充资料不能调用外部模型')
+
+        with patch.object(self.work.model.local_vision.opener, 'open', side_effect=respond), \
+                patch.object(self.work.model.opener, 'open', side_effect=deny_external):
+            run = self.work.create_result_package_review(self.package.id, 'test-target',
+                                                         context_revision=saved['revision'], review_supplement=True)
+            deadline = monotonic() + 4
+            while run['status'] in ('queued', 'running') and monotonic() < deadline:
+                sleep(.02)
+                run = self.work.get_run(run['id'])
+        self.assertEqual(run['status'], 'completed_review')
+        self.assertEqual(local_requests[0]['messages'][0]['images'], [image])
+        summary = json.loads(local_requests[1]['messages'][1]['content'])
+        self.assertEqual(summary['experiment_materials']['notes'], {'notes': '图像仅用于测试'})
+        self.assertIn('图像测试码', summary['experiment_materials']['image_observations'][0])
+        self.assertNotIn(image, json.dumps(run))
+        self.assertEqual(run['track_review']['answer']['supplement']['text_fields'], 1)
+
+    def test_model_rejects_confusing_no_control_with_no_igg_peaks(self):
+        choice = {**self.run['track_review']['answer']['decision'], 'action': 'keep', 'qvalue': None}
+        bad_reasons = (
+            'baseline 无 IgG 峰，comparison 有 IgG 峰',
+            'IgG 峰数量从 baseline 的 0 增加到 228522',
+            'comparison 出现 IgG 峰',
+            'baseline 的候选峰数为 0',
+        )
+        for reason in bad_reasons:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, '混淆'):
+                review.validate_decision({**choice, 'reason': reason}, self.evidence, adaptive=True)
+        self.assertEqual(review.validate_decision(
+            {**choice, 'reason': 'baseline 使用无 IgG 对照找峰，comparison 使用 IgG 对照找峰'},
+            self.evidence, adaptive=True)['action'], 'keep')
+
+    def test_model_rejects_incorrect_peak_counts_and_unavailable_significance(self):
+        choice = {**self.run['track_review']['answer']['decision'], 'action': 'keep', 'qvalue': None}
+        before = self.evidence['baseline']['peak_count']
+        after = self.evidence['comparison']['peak_count']
+        wrong = f'峰数从 {before:,} 降至 {after + 1000:,}'
+        with self.assertRaisesRegex(ValueError, '峰数与交付统计不一致'):
+            review.validate_decision({**choice, 'reason': wrong}, self.evidence, adaptive=True)
+        valid = f'峰数从 {before:,} 降至 {after:,}'
+        self.assertEqual(review.validate_decision(
+            {**choice, 'reason': valid}, self.evidence, adaptive=True)['action'], 'keep')
+        with self.assertRaisesRegex(ValueError, '峰数与交付统计不一致'):
+            review.validate_decision({**choice, 'reason': f'comparison 的峰数为 {after - 1:,}'},
+                                     self.evidence, adaptive=True)
+        self.assertEqual(review.validate_decision(
+            {**choice, 'reason': f'baseline 峰数为 {before:,}，comparison 峰数 {after:,}'},
+            self.evidence, adaptive=True)['action'], 'keep')
+        for reason in ('两组差异具有统计学显著性', '峰数具有统计学上显著性',
+                       '目标落峰比例未显著下降', 'FRiP 的差异未达显著水平'):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, '统计显著性'):
+                review.validate_decision({**choice, 'reason': reason}, self.evidence, adaptive=True)
+        self.assertEqual(review.validate_decision(
+            {**choice, 'reason': '无证据表明峰数变化具有统计学意义'}, self.evidence, adaptive=True)['action'], 'keep')
+
+    def test_team_model_retries_the_same_evidence_after_peak_misreading(self):
+        choice = self.run['track_review']['answer']['decision']
+        wrong = {**choice, 'reason': 'baseline 无 IgG 峰，comparison 出现 IgG 峰'}
+        (self.root / '.env').write_text('CUTTAG_LLM_BASE_URL=https://model.example/v1\nCUTTAG_LLM_MODEL=fixture\n'
+                                        'CUTTAG_LLM_API_KEY=fixture-token\nCUTTAG_ALLOW_MINIMAL_SUMMARY=1\n')
+        (self.root / '.local/delivered_qc_authorization.json').write_text(json.dumps({
+            'schema': review.DELIVERY_SCHEMA, 'source': 'explicit_user_reply', 'package_source': 'supercomputer',
+            'base_url': 'https://model.example/v1', 'model': 'fixture', 'allowed': sorted(review.DELIVERY_GROUPS),
+        }))
+        requests = []
+
+        class Transport:
+            def open(self, request, *, timeout):
+                requests.append(json.loads(request.data))
+                decision = wrong if len(requests) == 1 else choice
+                reply = {'finish_reason': 'stop', 'message': {'content': json.dumps(decision)}}
+                return BytesIO(json.dumps({'choices': [reply]}).encode())
+
+        result = ModelClient(self.root, opener=Transport()).review_pair(self.evidence, adaptive=True)
+        self.assertEqual(result['decision'], choice)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(json.loads(requests[0]['messages'][1]['content']),
+                         json.loads(requests[1]['messages'][1]['content']))
+        self.assertIn('模型混淆', requests[1]['messages'][0]['content'])
+
+    def test_local_review_retries_imagined_image_when_none_supplied(self):
+        vision = LocalVision()
+        choice = {**self.run['track_review']['answer']['decision'], 'action': 'keep', 'qvalue': None}
+        replies = [
+            {**choice, 'supplement_effect': '图像观察显示信号升高'},
+            {**choice, 'supplement_effect': '补充文字说明分组尚待确认'},
+        ]
+        with patch.object(vision, 'require_ready'), patch.object(vision, 'chat', side_effect=replies) as chat:
+            result = vision.review(self.evidence, '复核', lambda value: value,
+                                   {'values': {'notes': '分组尚待确认'}, 'images': []}, adaptive=True)
+        self.assertEqual(result['supplement']['images'], [])
+        self.assertEqual(result['supplement']['effect'], '补充文字说明分组尚待确认')
+        self.assertEqual(chat.call_count, 2)
+        self.assertIn('本次没有提供图片', chat.call_args_list[1].args[0][0]['content'])
+
     def test_ssh_account_cannot_change_while_an_accepted_job_is_pending(self):
         plan = self.accept()
         self.assertEqual(self.work.get_run(self.id)['remote_rerun']['ssh_identity'], 'legacy')
@@ -239,6 +374,8 @@ class SlurmRerunTest(unittest.TestCase):
 
     def test_return_checks_source_job_bed_counts_and_hashes(self):
         plan = self.accept()
+        # Historic receipts remain readable even though new jobs include downstream results.
+        plan.pop('downstream_version')
         stage = self.root / 'return'
         stage.mkdir()
         (stage / 'macs3.log').write_text('done\n')
@@ -261,9 +398,23 @@ class SlurmRerunTest(unittest.TestCase):
         source.files.update({'rerun.bed': b'chr1\t20\t32\tn\n', 'macs3.log': b'done\n',
             'peak_qc.tsv': b'peak_set\tsample_id\tpeak_count\tfragments_in_peaks\teffective_fragments\tfrip\n'
             b'rerun\ttest-target\t1\t20\t100\t0.2\nrerun\ttest-igg\t1\t8\t100\t0.08\n'})
+        source.files.update({
+            'annotation.log': b'annotation done\n', 'motif.log': b'HOMER done\n',
+            'peak_annotation.tsv': b'peak_set\tpeak_id\tchrom\tstart\tend\tregion\tnearest_gene\tdistance_to_tss\n'
+                                   b'with_IgG\tn\tchr1\t20\t32\tPromoter\tDEMO\t-20\n',
+            'motif_enrichment.tsv': b'peak_set\tmotif\tfdr\tp_value\tlog_p_value\tmatched_target_windows\n'
+                                    b'with_IgG\tTestMotif\t0.01\t1e-4\t-9.21\t1\n',
+            'motif_knownResults.txt': b'Motif Name\tConsensus\tP-value\tLog P-value\tq-value (Benjamini)\t'
+                                      b'Target\tPercent\tBackground\tPercent Background\n'
+                                      b'TestMotif\tACGT\t1e-4\t-9.21\t0.01\t1\t100%\t0\t0%\n',
+        })
         files = {name: {'bytes': len(source.files[name]), 'sha256': hashlib.sha256(source.files[name]).hexdigest()}
-                 for name in cluster.FILE_TYPES if name != 'receipt.json'}
-        source.files['receipt.json'] = json.dumps({**plan, 'job_id': '200', 'exit_code': 0, 'files': files}).encode()
+                 for name in (cluster.FILE_TYPES | cluster.DOWNSTREAM_FILES) if name != 'receipt.json'}
+        status = {'annotation': {'status': 'ready', 'rows': 1}, 'motif': {'status': 'ready', 'rows': 1, 'windows': 1}}
+        receipt = {**plan, 'job_id': '200', 'exit_code': 0, 'files': files, 'downstream': status}
+        source.files['receipt.json'] = json.dumps(receipt).encode()
+        with self.assertRaisesRegex(ValueError, '缺少注释'):
+            cluster.receipt_files({**receipt, 'downstream': {'motif': status['motif']}}, plan, '200')
         job = cluster.SlurmRerun(self.root, plan, ssh_identity='legacy')
         with patch.object(RemoteDirectory, 'from_record', return_value=source), \
                 patch.object(job, 'read', side_effect=lambda job_id, name, limit: source.files[name]) as transfer:
@@ -273,6 +424,11 @@ class SlurmRerunTest(unittest.TestCase):
             self.assertEqual({path.name for path in dest.iterdir()}, {'receipt.json', 'peak_qc.tsv', REMOTE_INDEX})
             self.assertEqual(job.collect('200', self.package), after)
             self.assertEqual(transfer.call_count, 2)
+            annotations, motifs = cluster.downstream_result(self.root, self.id)
+            self.assertEqual(annotations['preview'][0][:5], ['with_IgG', 'n', 'chr1', '20', '32'])
+            self.assertTrue(motifs['motif']['from_homer'])
+            self.assertEqual(motifs['motif']['groups']['with_IgG']['rows'], 1)
+            self.assertTrue(motifs['raw_url'].endswith('motif_knownResults.txt'))
             run = self.work.runs[self.id]
             run['remote_rerun'].update(after=after, job_id='200')
             bed = self.work.artifact(self.id, 'rerun.bed')[0]
@@ -307,6 +463,8 @@ class SlurmRerunTest(unittest.TestCase):
 
         def model(payload, on_request, *, adaptive=False, trial=False):
             on_request()
+            self.assertTrue(adaptive)
+            self.assertFalse(trial)
             review.validate_payload(payload, adaptive=adaptive)
             reassessing = payload['comparison'].get('rerun') is not None
             action, qvalue = ('keep', None) if reassessing else ('tune_igg_qvalue', .1)
@@ -361,7 +519,7 @@ class SlurmRerunTest(unittest.TestCase):
                     package = call(f'/api/result-packages/{package_id}/new-target')
                     self.assertEqual(package['storage'], 'remote')
 
-                    task = call(f'/api/result-packages/{package_id}/new-target/rerun-proposal', {}, 201)
+                    task = call(f'/api/result-packages/{package_id}/new-target/review', {}, 201)
                     proposal = finished(task['id'], 'awaiting_rerun')
                     self.assertEqual(proposal['track_review']['answer']['decision']['qvalue'], .1)
                     rerun.submit.assert_not_called()

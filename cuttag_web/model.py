@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .hospital_pair import TARGET as PAIR_TARGET
 from . import hospital_pair_review as pair_review
+from .local_vision import LocalVision
 from .qc_evidence import AUTH_GROUPS, SCHEMA, validate_groups
 from .sample_context import write_private
 
@@ -308,6 +309,7 @@ class ModelClient:
         self.timeout = timeout
         self.config_lock = threading.Lock()
         self.opener = opener or urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        self.local_vision = LocalVision()
 
     @property
     def receipt_path(self):
@@ -381,10 +383,11 @@ class ModelClient:
         return self._request_qc(payload, sample_id, QC_REVIEW_SYSTEM,
                                 lambda value: validate_qc_decision(value, payload), on_request)
 
-    def review_pair(self, payload, on_request=None, *, adaptive=False, trial=False):
+    def review_pair(self, payload, on_request=None, *, adaptive=False, trial=False, materials=None):
         pair_review.validate_payload(payload, adaptive)
-        config = read_config(self.root)
         prompt = pair_review.review_prompt(payload, adaptive, trial=trial)
+        if 'comparison' in payload:
+            prompt += '\n' + pair_review.PEAK_SETS_PROMPT
         allowed = self.delivery_review_allowed if payload['data_source'] == pair_review.DELIVERY_SCHEMA else self.pair_review_allowed
         reassessment = adaptive and 'rerun' in payload['comparison']
         token_limit = 4800 if reassessment else 3600
@@ -394,6 +397,11 @@ class ModelClient:
                 return pair_review.validate_decision(value, payload, adaptive)
             except ValueError as exc:
                 raise ModelReplyError(str(exc)) from None
+
+        if materials is not None:
+            return self.local_vision.review(payload, prompt, validate, materials, on_request, adaptive=adaptive)
+
+        config = read_config(self.root)
 
         def request(system, max_tokens):
             if not allowed(config=config):

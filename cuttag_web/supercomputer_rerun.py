@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
 
+from tools.slurm_peak_worker import DOWNSTREAM_VERSION
+
 from . import hospital_pair_review as review
 from .package_intake import software_versions
 from .pipeline import sha256
@@ -21,6 +23,10 @@ from .supercomputer_results import DISPLAY_LIMIT, TABLE_LIMIT, SupercomputerResu
 RUN_ID = r'run-[0-9a-f]{12}'
 FILE_TYPES = {'rerun.bed': 'text/tab-separated-values', 'peak_qc.tsv': 'text/tab-separated-values',
               'receipt.json': 'application/json', 'macs3.log': 'text/plain'}
+DOWNSTREAM_TABLES = {'annotation': 'peak_annotation.tsv', 'motif': 'motif_enrichment.tsv'}
+DOWNSTREAM_FILES = {name: 'text/tab-separated-values; charset=utf-8' for name in (
+    *DOWNSTREAM_TABLES.values(), 'motif_knownResults.txt')}
+DOWNSTREAM_FILES.update({name: 'text/plain; charset=utf-8' for name in ('annotation.log', 'motif.log')})
 OUTPUT = Path('outputs/supercomputer_reruns')
 
 
@@ -80,7 +86,7 @@ def confirmed_plan(package, case, run):
     return {'run_id': run['id'], 'package_id': package.id, 'target': case['sample_id'], 'control': case['control_id'],
             'reference': case['reference'], 'source_digest': package.supercomputer['digest'],
             'folder': package.supercomputer.get('folder', ''), 'qvalue': advice['qvalue'],
-            'first_pass_run': first_pass,
+            'first_pass_run': first_pass, 'downstream_version': DOWNSTREAM_VERSION,
             'before': {**before, 'qvalue': evidence['settings']['qvalue']},
             'versions': {'macs3': versions['MACS3'], 'bedtools': versions['BEDTools']}, 'slurm': package_profile(package)}
 
@@ -217,6 +223,8 @@ class SlurmRerun:
             'state=$(sacct -nX -P -j "$2" -o JobID,State | awk -F"|" -v id="$2" \'$1==id {print $2;exit}\'); '
             'if [[ -z "$state" ]]; then state=$(squeue -h -j "$2" -o "%T" 2>/dev/null || true); fi; '
             'if [[ "$state" == COMPLETED && ! -s receipt.json ]]; then echo MISSING_RECEIPT; '
+            'elif [[ "$state" == RUNNING && -f downstream-stage && ! -L downstream-stage ]]; then '
+            'case "$(head -c 16 downstream-stage)" in annotation) echo ANNOTATING;; motif) echo ENRICHING;; *) echo RUNNING;; esac; '
             'else printf "%s\\n" "$state"; fi', job_id).decode().strip().split()
         return state[0].rstrip('+') if state else 'PENDING'
 
@@ -267,7 +275,10 @@ class SlurmRerun:
             return registered()
         check_package(package, self.plan)
         raw = self.read(job_id, 'receipt.json', 65536)
-        files = receipt_files(json.loads(raw), self.plan, job_id)
+        receipt = json.loads(raw)
+        files = receipt_files(receipt, self.plan, job_id)
+        if receipt.get('downstream') and read_config(self.root).get('publish_delivery') is True:
+            self.check_publication(job_id)
         scope = {**self.remote.source_record(), 'directory': self.directory, 'folder': ''}
         remote = RemoteDirectory.from_record(self.root, scope)
         verified = remote.verify_files(files)
@@ -283,6 +294,9 @@ class SlurmRerun:
             bed = RemoteFile(remote, 'rerun.bed', verified['rerun.bed'])
             after = verify_metrics(table, bed, self.plan, package)
             index = {'source': scope, 'files': verified, 'after': after}
+            if 'downstream' in receipt:
+                checked_downstream_counts(receipt['downstream'], after['peak_count'])
+                index['downstream'] = receipt['downstream']
             (stage / REMOTE_INDEX).write_text(json.dumps(index, ensure_ascii=False), encoding='utf-8')
             try:
                 stage.rename(destination)
@@ -300,11 +314,43 @@ def receipt_files(receipt, plan, job_id):
             or receipt.get('exit_code') != 0):
         raise ValueError('回传作业、输入、版本或参数与确认记录不一致')
     files = receipt.get('files', {})
-    if (set(files) != FILE_TYPES.keys() - {'receipt.json'}
+    expected_files = FILE_TYPES.keys() - {'receipt.json'}
+    version = plan.get('downstream_version')
+    if version != receipt.get('downstream_version') or (version is None and 'downstream' in receipt):
+        raise ValueError('重跑下游回执与确认的任务版本不符')
+    if version is not None:
+        if version != DOWNSTREAM_VERSION:
+            raise ValueError('重跑下游版本暂不支持')
+        status = receipt.get('downstream')
+        if not isinstance(status, dict) or status.keys() != DOWNSTREAM_TABLES.keys():
+            raise ValueError('重跑下游回执缺少注释或 Motif 状态')
+        for kind, item in status.items():
+            expected_files.add(kind + '.log')
+            if not isinstance(item, dict) or item.get('status') not in ('ready', 'empty', 'failed'):
+                raise ValueError('重跑下游文件状态无效')
+            state = item['status']
+            if state != 'failed':
+                expected_files.add(DOWNSTREAM_TABLES[kind])
+                counts = {'rows'} if kind == 'annotation' else {'rows', 'windows'}
+                if set(item) != counts | {'status'} or any(
+                    type(item[k]) is not int or (item[k] <= 0 if state == 'ready' else item[k] != 0) for k in counts
+                ):
+                    raise ValueError('重跑下游条目计数无效')
+            elif set(item) != {'status'}:
+                raise ValueError('重跑下游失败的记录无效')
+            if kind == 'motif' and state == 'ready':
+                expected_files.add('motif_knownResults.txt')
+    if (set(files) != expected_files
             or any(type(row.get('bytes')) is not int or not 0 <= row['bytes'] <= DISPLAY_LIMIT
                    or not re.fullmatch(r'[0-9a-f]{64}', row.get('sha256', '')) for row in files.values())):
         raise ValueError('回传文件清单无效')
     return files
+
+
+def checked_downstream_counts(status, peaks):
+    annotation, motif = status['annotation'], status['motif']
+    if (annotation.get('rows', peaks) != peaks or motif.get('windows', 0) > peaks):
+        raise ValueError('重跑下游统计与本次峰集不一致')
 
 
 def check_package(package, plan):
@@ -314,12 +360,16 @@ def check_package(package, plan):
 
 def verify_return(folder, plan, job_id, package):
     check_package(package, plan)
-    files = receipt_files(json.loads((folder / 'receipt.json').read_text()), plan, job_id)
+    receipt = json.loads((folder / 'receipt.json').read_text())
+    files = receipt_files(receipt, plan, job_id)
     for name, row in files.items():
         path = folder / name
         if path.resolve() != path or path.stat().st_size != row['bytes'] or sha256(path) != row['sha256']:
             raise ValueError(f'回传文件校验失败 {name}')
-    return verify_metrics(folder / 'peak_qc.tsv', folder / 'rerun.bed', plan, package)
+    after = verify_metrics(folder / 'peak_qc.tsv', folder / 'rerun.bed', plan, package)
+    if 'downstream' in receipt:
+        checked_downstream_counts(receipt['downstream'], after['peak_count'])
+    return after
 
 
 def verify_metrics(table, bed, plan, package):
@@ -372,3 +422,61 @@ def result_file(root, run, name):
             or source['ssh_identity'] != remote.get('ssh_identity', 'legacy') or name not in index['files']):
         raise ValueError('登记的超算产物与重算记录不一致')
     return RemoteFile(RemoteDirectory.from_record(root, source), name, index['files'][name])
+
+
+def downstream_result(root, run_id, name=None):
+    """Use the same verified file index on the submitting or a freshly synced client."""
+    if not re.fullmatch(RUN_ID, run_id):
+        raise ValueError('重跑编号无效')
+    folder = root / OUTPUT / run_id
+    receipt_path = folder / 'receipt.json'
+    if receipt_path.resolve() != receipt_path or not receipt_path.is_file() or receipt_path.stat().st_size > 65536:
+        raise ValueError('请先同步这次超算重跑的结果')
+    receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+    index = read_index(folder / REMOTE_INDEX)
+    if receipt['run_id'] != run_id or not index.get('downstream') or receipt.get('downstream') != index['downstream']:
+        raise ValueError('这次历史重跑没有新峰注释和 Motif 结果')
+    source = index['source']
+    package = ResultPackage(root, receipt['package_id'])
+    check_package(package, receipt)
+    if (source['directory'] != f"{profile(root)['directory']}/{run_id}" or source.get('folder')
+            or source['ssh_identity'] != package.supercomputer.get('ssh_identity')
+            or package.pair(receipt['target'])['target']['control_id'] != receipt['control']):
+        raise ValueError('超算重跑下游索引与原交付不一致')
+    remote = RemoteDirectory.from_record(root, source)
+    files = receipt_files(receipt, receipt, receipt['job_id'])
+
+    def asset(key):
+        info = index['files'].get(key)
+        if key not in DOWNSTREAM_FILES or key not in files or not info or any(
+                info.get(field) != files[key][field] for field in ('bytes', 'sha256')):
+            raise ValueError('这次重跑没有登记此文件')
+        return RemoteFile(remote, key, info)
+
+    if name is not None:
+        return asset(name), DOWNSTREAM_FILES[name]
+
+    from .downstream_results import DownstreamResults, PREVIEW_LIMIT
+
+    base = f'/api/rerun-downstream/{run_id}'
+    raw = {'with_IgG': asset('motif_knownResults.txt')} if 'motif_knownResults.txt' in files else {}
+    inspector = DownstreamResults(package, receipt['target'], homer_originals=raw)
+    checked_downstream_counts(index['downstream'], index['after']['peak_count'])
+    results = []
+    for step, kind, label in [('annotation', 'peak_annotation', '新峰注释'),
+                              ('motif', 'motif_enrichment', '新峰 Motif 富集')]:
+        status = index['downstream'][step]
+        row = {'kind': kind, 'label': label, **status, 'log': f'{base}/{step}.log'}
+        if status['status'] != 'failed':
+            table = DOWNSTREAM_TABLES[step]
+            preview = step == 'annotation' and status['rows'] > PREVIEW_LIMIT
+            inspected = inspector.table(kind, asset(table), None, limit=PREVIEW_LIMIT if preview else None)
+            if inspected['count'] != (PREVIEW_LIMIT if preview else status['rows']):
+                raise ValueError(f'{label}表与回执计数不一致')
+            row.update(inspected, url=f'{base}/{table}', filename=table)
+            if preview:
+                row['status'] = 'preview'
+            if step == 'motif' and raw:
+                row['raw_url'] = f'{base}/motif_knownResults.txt'
+        results.append(row)
+    return results

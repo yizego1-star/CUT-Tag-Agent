@@ -91,6 +91,8 @@ def write_private(path, data):
 
 def with_revision(record):
     content = {key: record[key] for key in ('values', 'confirmed', 'images')}
+    if 'peak_setting' in record:
+        content['peak_setting'] = record['peak_setting']
     revision = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
     return {**record, 'revision': revision}
 
@@ -118,8 +120,14 @@ class SampleContext:
             if self.path.stat().st_size > 32 * 1024:
                 raise ValueError('保存的实验信息超出长度限制')
             raw = json.loads(self.path.read_text(encoding='utf-8'))
-        if not isinstance(raw, dict) or set(raw) != STATE_FIELDS:
+        if not isinstance(raw, dict) or set(raw) not in (STATE_FIELDS, STATE_FIELDS | {'peak_setting'}):
             return with_revision({'values': checked_context(raw), 'confirmed': [], 'images': [], 'updated_at': None})
+        if 'peak_setting' in raw:
+            setting = raw['peak_setting']
+            if (not isinstance(setting, dict) or set(setting) != {'basis', 'mode'}
+                    or not isinstance(setting['basis'], str) or not re.fullmatch(IMAGE_ID, setting['basis'])
+                    or setting['mode'] not in ('narrow', 'broad')):
+                raise ValueError('保存的首算峰型记录无效。')
         images = raw['images']
         if (not isinstance(images, list) or len(images) > MAX_IMAGES
                 or any(not isinstance(item, dict) or set(item) != {'id', 'name', 'bytes', 'mime'}
@@ -130,7 +138,7 @@ class SampleContext:
             raise ValueError('图像资料记录无效')
         return with_revision({**raw, 'values': checked_context(raw['values']), 'confirmed': confirmations(raw['confirmed'])})
 
-    def save(self, changes):
+    def save(self, changes, *, peak_setting=None):
         current = self.read()
         attachments = {}
         if isinstance(changes, dict) and set(changes) == {'values', 'confirmed', 'revision', 'keep_images', 'new_images'}:
@@ -160,6 +168,10 @@ class SampleContext:
 
         record = {'values': values, 'confirmed': confirmed, 'images': images,
                   'updated_at': datetime.now(timezone.utc).isoformat()}
+        if peak_setting is None and all(values.get(k) == current['values'].get(k) for k in ('target', 'antibody')):
+            peak_setting = current.get('peak_setting')
+        if peak_setting:
+            record['peak_setting'] = peak_setting
         snapshot = with_revision(record)
         if snapshot['revision'] == current['revision']:
             return current
@@ -185,3 +197,19 @@ class SampleContext:
         if not item or path.resolve() != path or not path.is_file() or path.stat().st_size != item['bytes']:
             raise ValueError('找不到这张实验图像')
         return path, item['mime']
+
+    def review_material(self, record):
+        """Read the saved revision for the loopback model, without file names or paths."""
+        encoded = []
+        if sum(item['bytes'] for item in record['images']) > MAX_TOTAL_IMAGE_BYTES:
+            raise ValueError('本次实验图像超过 8 MB')
+        for item in record['images']:
+            path = self.assets / item['id']
+            if path.resolve() != path or not path.is_file():
+                raise ValueError('找不到待复核的实验图片，请重新添加')
+            with path.open('rb') as stream:
+                data = stream.read(MAX_IMAGE_BYTES + 1)
+            if len(data) != item['bytes'] or hashlib.sha256(data).hexdigest() != item['id']:
+                raise ValueError('实验图片与保存的记录不一致，请重新添加')
+            encoded.append(base64.b64encode(data).decode('ascii'))
+        return {'values': record['values'], 'images': encoded}
