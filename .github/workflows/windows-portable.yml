@@ -46,7 +46,7 @@ jobs:
           with zipfile.ZipFile("CUTTag-Windows-x64.zip") as bundle:
               for name in sorted(bundle.namelist()):
                   if not name.endswith("/") and (name.startswith(("runtime/", "cuttag_web/", "web/dist/", "tools/", "examples/")) or name in ("app.py", "启动工作台.cmd")):
-                      print("PARITY-SHA256", hashlib.sha256(bundle.read(name).replace(b"\\r\\n", b"\\n")).hexdigest(), name.encode("utf-8").hex())
+                      print("PARITY-SHA256", hashlib.sha256(bundle.read(name).replace(b"\r\n", b"\n")).hexdigest(), name.encode("utf-8").hex())
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
