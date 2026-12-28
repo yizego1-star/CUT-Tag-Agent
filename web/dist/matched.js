@@ -212,6 +212,9 @@ const MatchedStudy = (() => {
         ${get("normalized_counts.tsv","归一化计数") }${get("size_factors.tsv","缩放因子")}
         ${get("diff_peaks.tsv","差异全表 · log₂FC / FDR") }${get("significant_peaks.tsv","显著峰")}
         ${get("union_annotation.tsv","峰注释和候选增强子")}</div>
+       <div class="library-files"><b>按分组载入 IGV</b>
+        ${["CPM","Spike-in"].map(unit=>`<a href="#tracks/${record.run_id}/${mode}/${unit}">比较${modeName(mode)} · ${unit}</a>`).join("")}
+       </div><p class="field-help">选好单位后，轨道比较会换成本次任务过滤后的全部目标样本，按 A、B 分组排列。可另加 IgG 或未过滤轨道，再输入基因名或坐标。</p>
        ${replicateSupport(m)}
        ${m.preview.length ? `<h3>显著峰预览</h3><div class="table-wrap"><table><thead><tr><th>峰编号</th><th>最近基因</th><th>log₂FC</th><th>FDR</th></tr></thead>
          <tbody>${m.preview.map(r=>`<tr><td>${escape(r.peak_id)}</td><td>${escape(r.gene)}</td><td>${Number(r.log2FC).toFixed(3)}</td><td>${Number(r.fdr).toExponential(2)}</td></tr>`).join("")}</tbody></table></div>` : ""}

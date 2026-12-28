@@ -81,8 +81,15 @@ const run = "run-abcdef000123";
       await p.getByText("归一化计数",{exact:true}).first().click();
       const text = fs.readFileSync(await (await download).path(),"utf8");
       assert.match(text,/^peak_id\tlib0\tlib1\tlib2\tlib3\npeak_/);
-      await p.goto(origin+"/#tracks");
+      await p.getByRole("link",{name:"比较窄峰 · Spike-in",exact:true}).click();
       const frame = p.frameLocator("#track-comparison");
+      await frame.getByText("已选 4 条",{exact:true}).waitFor();
+      assert.equal(await frame.locator("#track-peaks").inputValue(),"controlled");
+      assert.equal(await frame.locator("#track-scale").inputValue(),"target");
+      assert.equal(await frame.getByLabel("lib0 · 已过滤 Spike-in 显示名").inputValue(),"groupA · lib0");
+      assert.equal(await frame.getByLabel("lib3 · 已过滤 Spike-in 显示名").inputValue(),"groupB · lib3");
+      assert.match(await frame.getByLabel("lib2 · 已过滤 Spike-in 的交付版本").inputValue(),/narrow$/);
+      await frame.locator("#track-clear").click();
       for (const item of ["lib0 · 已过滤 CPM","lib0 · 未过滤 CPM"]) {
         await frame.getByRole("checkbox",{name:item,exact:true}).check();
       }

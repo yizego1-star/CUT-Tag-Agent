@@ -67,7 +67,8 @@ async function api(path, options = {}) {
 }
 
 function showView(route) {
-  const tracks = /^tracks(?:\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+))?$/.exec(route);
+  const study = /^tracks\/(run-[0-9a-f]{12})\/(broad|narrow)\/(CPM|Spike-in)$/.exec(route);
+  const tracks = study || /^tracks(?:\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+))?$/.exec(route);
   const difference = /^differential(?:\/(matched|run-[0-9a-f]{12}))?$/.exec(route);
   const runId = /^history\/(run-[0-9a-f]{12})$/.exec(route)?.[1] || null;
   const resultPackage = /^result-packages(?:\/([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\/([A-Za-z0-9][A-Za-z0-9_.-]*))?)?$/.exec(route);
@@ -91,9 +92,10 @@ function showView(route) {
   document.title = views[view] + " · CUT&Tag";
   if (tracks) {
     const frame = $("#track-comparison");
-    const src = "/igv-view.html?compare=1" + (tracks[1] ? "&package=" + tracks[1] + "&sample=" + tracks[2] : "");
-    if (!frame.getAttribute("src")) frame.src = src;
-    else if (tracks[1]) frame.contentWindow.postMessage({addTrack: {package:tracks[1], sample:tracks[2]}}, location.origin);
+    const requested = study ? {package:study[1], mode:study[2], scale:study[3]} :
+      tracks[1] ? {package:tracks[1], sample:tracks[2]} : null;
+    if (!frame.getAttribute("src")) frame.src = "/igv-view.html?" + new URLSearchParams({compare:1, ...requested});
+    else if (requested) frame.contentWindow.postMessage({addTrack:requested}, location.origin);
     else frame.contentWindow.postMessage("track-visible", location.origin);
   }
   if (difference) loadDifferential(difference[1]);

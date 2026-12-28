@@ -340,6 +340,17 @@ class MatchedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '版本'):
             job.submit()
 
+    def test_large_alignment_verification_scales_timeout_without_copying_files(self):
+        remote = RemoteDirectory(self.root, 'test/project/results')
+        for size, minimum in ((128, 180), (5_000_000_000, 600)):
+            meta = {'bytes': size, 'sha256': digest(size)}
+            with patch.object(remote, 'read_only', return_value=f'lib.bam\t{size}:stamp\n'.encode()) as ask:
+                result = remote.verify_files({'lib.bam': meta})
+            self.assertEqual(result['lib.bam']['stamp'], f'{size}:stamp')
+            self.assertGreaterEqual(ask.call_args.kwargs['timeout'], minimum)
+            self.assertIn('sha256sum', ask.call_args.args[0])
+            self.assertFalse((self.root / 'lib.bam').exists())
+
     def test_filter_half_open_edges_and_insert_crossing(self):
         p = self.root / 'mask.tsv'
         p.write_text('chr1\t100\t130\nchr1\t110\t116\nchr1\t130\t170\nchr1\t200\t210\n')

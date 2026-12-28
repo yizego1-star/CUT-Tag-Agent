@@ -160,13 +160,16 @@ class RemoteDirectory(SupercomputerSSH):
         script = (
             f'set -- {shlex.join(words)}; '
             'while [ "$#" -gt 0 ]; do name=$1; size=$2; checksum=$3; shift 3; '
-            'file=$(realpath -e -- "$name"); test "$file" = "$PWD/$name" && test -f "$file"; '
+            'file=$(realpath -e -- "$name"); test "$file" = "$PWD/$name"; test -f "$file"; '
             'stamp=$(stat -c "%s:%d:%i:%y" -- "$file"); test "${stamp%%:*}" = "$size"; '
             'digest=$(sha256sum -- "$file"); test "${digest%% *}" = "$checksum"; '
             'test "$(stat -c "%s:%d:%i:%y" -- "$file")" = "$stamp"; '
             'printf "%s\\t%s\\n" "$name" "$stamp"; done'
         )
-        raw = self.read_only(script, timeout=180, error='超算展示文件未通过校验。请检查交付版本和文件大小。')
+        # Whole aligned libraries can require more than three minutes to hash on busy storage.
+        size = sum(item['bytes'] for item in files.values())
+        timeout = min(1800, max(180, 60 + size // (8 * 1024 * 1024)))
+        raw = self.read_only(script, timeout=timeout, error='超算展示文件未通过校验。请检查交付版本和文件大小。')
         stamps = dict(line.split('\t', 1) for line in raw.decode('utf-8').splitlines())
         if stamps.keys() != files.keys():
             raise ValueError('超算文件校验结果不完整')
@@ -177,7 +180,7 @@ class RemoteDirectory(SupercomputerSSH):
             raise ValueError('超算文件读取范围无效')
         name, stamp = shlex.quote(relative_path(name)), shlex.quote(stamp)
         assert_version = (
-            f'file=$(realpath -e -- {name}); test "$file" = "$PWD"/{name} && test -f "$file"; '
+            f'file=$(realpath -e -- {name}); test "$file" = "$PWD"/{name}; test -f "$file"; '
             f'test "$(stat -c "%s:%d:%i:%y" -- "$file")" = {stamp}'
         )
         script = assert_version

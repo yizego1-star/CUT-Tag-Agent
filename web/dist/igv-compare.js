@@ -59,7 +59,7 @@ export async function startComparison(igv, params, showRules, fitBrowser) {
     if (event.source !== window.parent || event.origin !== location.origin) return;
     if (event.data === "track-visible") frameSize();
     const add = event.data?.addTrack;
-    if (typeof add?.package === "string" && typeof add.sample === "string") {
+    if (typeof add?.package === "string" && (typeof add.sample === "string" || typeof add.mode === "string")) {
       if (busy || loading) pendingTrack = add;
       else refresh(add);
     }
@@ -83,7 +83,8 @@ export async function startComparison(igv, params, showRules, fitBrowser) {
   }
   function add(row) {
     const used = selected.map(item => item.color);
-    selected.push({row, name: row.sample, color: colors.find(c => !used.includes(c)) || colors[selected.length % colors.length]});
+    const name = row.matched_branch ? row.label + " · " + row.matched_branch : row.sample;
+    selected.push({row, name, color: colors.find(c => !used.includes(c)) || colors[selected.length % colors.length]});
   }
   function list() {
     const search = $("#track-search").value.trim().toLowerCase();
@@ -214,7 +215,27 @@ export async function startComparison(igv, params, showRules, fitBrowser) {
       }
       if (selected.length !== kept.length) catalog.errors.push("部分已选轨道不可用，已从选择中移除。");
       selected.splice(0, selected.length, ...kept);
-      if (requested) {
+      if (requested?.mode) {
+        const rows = catalog.tracks.filter(r => r.package === requested.package &&
+          r.matched_mode === requested.mode && r.study_branch === "filtered" &&
+          r.role === "target" && r.normalization === requested.scale);
+        if (rows.length < 2 || rows.length > catalog.limit) {
+          catalog.errors.push("本次配对交付的目标轨道不齐，请重新同步并核对任务。");
+        } else {
+          picker.open = true;
+          $("#track-search").value = requested.package;
+          $("#track-peaks").value = "controlled";
+          $("#track-scale").value = "target";
+          $("#track-ranges").value = "";
+          selected.splice(0);
+          for (const row of rows.sort((x,y)=>x.study_order.localeCompare(y.study_order))) {
+            add(row);
+            const group = row.study_group.replace(/[<>]/g,"");
+            const title = group + " · " + row.label;
+            selected[selected.length-1].name = title.length <= 50 ? title : row.label;
+          }
+        }
+      } else if (requested) {
         picker.open = true;
         $("#track-search").value = "";
         const row = catalog.tracks.find(r => r.package === requested.package && r.sample === requested.sample);
@@ -274,8 +295,9 @@ export async function startComparison(igv, params, showRules, fitBrowser) {
       const tracks = view.tracks.map((track, i) => {
         const item = chosen[track.index];
         const signal = track.format === "bigwig";
+        const mode = {broad:"宽",narrow:"窄"}[item.row.matched_mode] || "";
         const name = signal ? item.name + " · " + (track.normalization || "单位待核") :
-          item.name + " · " + track.name + "峰";
+          item.name + " · " + track.name + mode + "峰";
         return {...track, order:i+1, name, color:item.color, ...(signal ? {
           type:"wig", height:66, min:0, autoscale:true
         } : {type:"annotation", height:28, displayMode:"COLLAPSED", indexed:false})};
@@ -342,7 +364,8 @@ export async function startComparison(igv, params, showRules, fitBrowser) {
       nextTrack();
     }
   };
-  await refresh(params.has("package") ? {package:params.get("package"), sample:params.get("sample")} : null);
+  await refresh(params.has("package") ? {package:params.get("package"), sample:params.get("sample"),
+    mode:params.get("mode"), scale:params.get("scale")} : null);
 }
 
 // IGV 3.8.9 exports track canvases, but omits the HTML region overlays. Capture the

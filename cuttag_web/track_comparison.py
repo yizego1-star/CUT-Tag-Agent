@@ -170,7 +170,8 @@ def _matched_tracks(record):
                             label=sid, reference=ref, fingerprint=fingerprint, hg38=True, remote=True,
                             comparison=False, job=s['job_id'], synthetic=False, normalization=scale,
                             bin_bp='25', duplicate_mode=row.get('duplicate_mode', ''), scope='whole_genome',
-                            locus='', peaks=peaks, matched_branch=shown, matched_mode=mode)
+                            locus='', peaks=peaks, matched_branch=shown, matched_mode=mode,
+                            study_group=row['group'], study_order=lib['library'], study_branch=branch)
                         yield meta, sizes, prefix
 
 
