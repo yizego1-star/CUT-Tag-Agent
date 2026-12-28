@@ -588,7 +588,9 @@ class ResultPackage:
                 'retained_files': retained_files,
                 'reports': self.delivery_reports(sample_id),
                 'run_parameters': {alias: {key: value(row, key) for key in (
-                    'bin_bp', 'normalization', 'qvalue', 'peak_mode', 'tool_version', 'scope',
+                    'bin_bp', 'normalization', 'qvalue', 'peak_mode', 'tool_version', 'scope', 'broad_cutoff',
+                    'duplicate_mode', 'spikein_fragments', 'scale_factor', 'input_fragments',
+                    'effective_fragments', 'marked_fragments',
                 ) if value(row, key)} for alias, row in files.items() if alias in available and alias.endswith(('.bw', '.bed'))},
                 'source': 'supercomputer' if self.from_supercomputer else 'local',
                 'storage': self.supercomputer.get('storage', 'local'),
@@ -651,8 +653,9 @@ class ResultPackage:
         track, other_track, baseline, compared = (files[name] for name in names)
         blacklist = value(baseline, 'blacklist_applied')
         if (any(files[name]['scope'] != 'whole_genome' for name in names)
-                or any(value(track, key) != value(other_track, key) for key in ('bin_bp', 'normalization'))
-                or any(value(baseline, key) != value(compared, key) for key in ('peak_mode', 'qvalue', 'blacklist_applied'))
+                or any(value(track, key) != value(other_track, key) for key in ('bin_bp', 'normalization', 'duplicate_mode'))
+                or any(value(baseline, key) != value(compared, key)
+                       for key in ('peak_mode', 'qvalue', 'broad_cutoff', 'blacklist_applied'))
                 or (blacklist not in ('true', 'false') and (blacklist or not self.from_supercomputer))):
             raise ValueError('配对轨道或两套峰的范围和计算口径不一致')
         if not value(baseline, 'peak_set_id') or not value(compared, 'peak_set_id') or baseline['peak_set_id'] == compared['peak_set_id']:

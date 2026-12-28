@@ -115,7 +115,8 @@ def library(app):
 
     def order(p):
         index = p.remote_index
-        job = index.get('comparison_job_id') or index.get('exploration', {}).get('job_id') or jobs.get(p.id)
+        job = (index.get('comparison_job_id') or index.get('exploration', {}).get('job_id')
+               or p.supercomputer.get('first_pass_job_id') or jobs.get(p.id))
         return (int(job or 0), (p.folder / 'samples.tsv').stat().st_mtime_ns)
 
     for p in sorted(packages.values(), key=order, reverse=True):
@@ -138,6 +139,11 @@ def library(app):
             )
             if p.supercomputer.get('paired_source'):
                 version['pairedSource'] = p.supercomputer['paired_source']
+            if p.supercomputer.get('processing'):
+                processing = p.supercomputer['processing']
+                version['settings'] = {k: processing[k] for k in ('peak_mode', 'normalization', 'duplicate_mode')}
+                version['versionOf'] = p.supercomputer.get('version_of', '')
+                version['job'] = order(p)[0]
             originals.append(version)
             if p.from_supercomputer:
                 entry(sid)['originals'].append(version)
@@ -148,6 +154,8 @@ def library(app):
     for row in samples.values():
         versions = row['originals']
         if versions:
+            previous = {v['versionOf'] for v in versions if v.get('versionOf')}
+            versions.sort(key=lambda version: version['packageId'] in previous)
             paired_version = next((v for v in versions if v.get('pairedSource') == versions[0]['packageId']), None)
             if paired_version:
                 versions.remove(paired_version)

@@ -36,22 +36,34 @@ def delivery_files(directory, sample):
     sid = sample['sample_id']
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,119}', sid):
         raise ValueError('目标样本标识无效')
-    metadata = [source_file(directory, name).read_bytes() for name in TABLES]
-    if hashlib.sha256(b'\0'.join(metadata)).hexdigest() != sample['digest']:
-        raise ValueError('交付包与已核对的版本不同')
-    sums = {}
-    for line in metadata[-1].decode().splitlines():
-        digest, path = line.split(maxsplit=1)
-        sums[path.lstrip('*').removeprefix('./')] = digest
-    files = {}
-    for key, name in {
+    sums = delivery_sums(directory, sample)
+    return checked_files(directory, sums, {
         'reference': 'reference/chrom.sizes',
         'peaks': 'peaks/without_IgG.bed',
         'bigwig': f'samples/{sid}/signal/{sid}.bw',
         'bam': f'samples/{sid}/alignment/{sid}.bam',
         'bai': f'samples/{sid}/alignment/{sid}.bam.bai',
         'tss': 'signal/TSS.heatmap.png',
-    }.items():
+    })
+
+
+def delivery_sums(directory, sample):
+    metadata = [source_file(directory, name).read_bytes() for name in TABLES]
+    if hashlib.sha256(b'\0'.join(metadata)).hexdigest() != sample['digest']:
+        raise ValueError('交付包与已核对的版本不同')
+    sums = {}
+    for line in metadata[-1].decode().splitlines():
+        digest, path = line.split(maxsplit=1)
+        key = path.lstrip('*').removeprefix('./')
+        if key in sums or not re.fullmatch(r'[a-f0-9]{64}', digest):
+            raise ValueError('交付校验清单有重复或无效记录')
+        sums[key] = digest
+    return sums
+
+
+def checked_files(directory, sums, paths):
+    files = {}
+    for key, name in paths.items():
         path = source_file(directory, name)
         if sha256(path) != sums.get(name):
             raise ValueError(f'交付文件校验失败：{name}')

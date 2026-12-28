@@ -13,6 +13,10 @@ import tempfile
 from copy import copy
 from pathlib import Path, PurePosixPath
 
+from tools.slurm_fastq_worker import (
+    PROCESSING_KEYS, PROCESSING_RECORD, check_counts, coverage_settings, host_recipe, processing_revision,
+)
+
 from .downstream_results import DELIVERABLES
 from .delivery_reports import PACKAGE_REPORTS, SAMPLE_REPORTS
 from .package_intake import PackageIntake
@@ -29,7 +33,9 @@ PAIRING_RECORD = 'provenance/igg_pairing.json'
 FIRST_PASS_RECORD = 'provenance/first_pass.json'
 PEAK_SETTING_RECORD = 'provenance/peak_setting.json'
 DOWNSTREAM_PATHS = {kind: f'{kind}.{"bed" if kind == "consensus_peaks" else "tsv"}' for kind in DELIVERABLES}
-MANIFEST_COLUMNS = ('control_id', 'peak_set_id', 'normalization', 'bin_bp', 'peak_mode', 'qvalue', 'tool_version', 'broad_cutoff')
+MANIFEST_COLUMNS = ('control_id', 'peak_set_id', 'normalization', 'bin_bp', 'peak_mode', 'qvalue', 'tool_version',
+                    'broad_cutoff', 'duplicate_mode', 'spikein_fragments', 'scale_factor',
+                    'input_fragments', 'effective_fragments', 'marked_fragments')
 QC_COLUMNS = ('raw_read_pairs', 'clean_read_pairs', 'raw_q30_rate', 'clean_q30_rate',
               'retained_fraction', 'effective_per_clean_pair')
 RETAINED_SAMPLE_FILES = (
@@ -259,10 +265,20 @@ def delivery_checksums(data):
     return checksums
 
 
-def peak_parameters(remote, peak_set):
+def peak_parameters(remote, peak_set, *, expected_bams=None):
     header = remote.read(f'peaks/{peak_set}_peaks.xls', 4096, prefix_only=True).decode('utf-8', errors='replace')
     def match(pattern):
         return re.search(pattern, header, re.MULTILINE)
+    if expected_bams is not None:
+        # MACS3 records the actual input lists in both narrow and broad peak reports.
+        # Never carry the raw paths into a report, log or model request.
+        for label, sid in zip(('ChIP-seq', 'control'), expected_bams):
+            found = re.findall(rf'^# {label} file = (.+)$', header, re.MULTILINE)
+            raw = found[0].strip() if len(found) == 1 else ''
+            one = re.fullmatch(r"""\[(['"])([^'"\r\n]+)\1\]""", raw)
+            if (not sid and raw not in ('None', '[]')
+                    or sid and (not one or PurePosixPath(one[2]).name != f'{sid}.bam')):
+                raise ValueError('MACS3 实际使用的目标或 IgG 与本次确认的样本不符。')
     strong = match(r'^# qvalue cutoff for narrow/strong regions = ([\deE.+-]+)$')
     weak = match(r'^# qvalue cutoff for broad/weak regions = ([\deE.+-]+)$')
     narrow = match(r'^# qvalue cutoff = ([\deE.+-]+)$')
@@ -286,6 +302,53 @@ def confirmed_peak_matches(measured, mode):
             and (mode != 'broad' or measured.get('broad_cutoff') == 0.10))
 
 
+def verified_processing(remote, checksums, qc, registration, peak, plan):
+    """Reconcile the submitted policy, executed per-library recipes and returned counts."""
+    def checked_read(name, limit=65536):
+        if name not in checksums:
+            raise ValueError('交付缺少重复处理或覆盖轨道凭据。')
+        raw = remote.read(name, limit)
+        if hashlib.sha256(raw).hexdigest() != checksums[name]:
+            raise ValueError('重复处理或覆盖轨道凭据未通过文件校验。')
+        return raw
+
+    data = json.loads(checked_read(PROCESSING_RECORD))
+    if (not isinstance(data, dict) or set(data) != {*PROCESSING_KEYS, 'peak_setting_revision', 'libraries'}
+            or not registration or not peak or not isinstance(data['libraries'], dict)
+            or any(data[key] != registration.get(key) for key in ('target', 'control', 'batch', 'stage', 'reference'))
+            or data['peak_mode'] != peak['peak_mode']
+            or data['peak_setting_revision'] != peak['peak_setting_revision']
+            or data['peak_setting_revision'] != registration.get('processing_revision')
+            or data['peak_setting_revision'] != processing_revision(data)
+            or plan and any(data[key] != plan.get(key) for key in PROCESSING_KEYS)):
+        raise ValueError('交付中的重复处理、轨道或峰型与确认的首算设置不一致。')
+    ids = set(filter(None, (data['target'], data['control'])))
+    if (set(data['libraries']) != ids or len(qc) != len(ids)
+            or {row['sample_id'] for row in qc} != ids):
+        raise ValueError('覆盖轨道的样本与质控表不匹配。')
+    for row in qc:
+        sid = row['sample_id']
+        library = data['libraries'][sid]
+        settings = coverage_settings(data, sid)
+        if (not isinstance(library, dict)
+                or set(library) != {*settings, 'input_fragments', 'effective_fragments', 'marked_fragments'}
+                or any(library[key] != val or type(library[key]) is not type(val) for key, val in settings.items())
+                or checked_read(f'provenance/host-{sid}.sh') not in
+                (host_recipe(data, sid).encode(), host_recipe(data, sid, legacy=True).encode())):
+            raise ValueError('实际覆盖轨道脚本、分箱或缩放系数与确认设置不符。')
+        count = library['effective_fragments']
+        check_counts(data['duplicate_mode'], library['input_fragments'], count, library['marked_fragments'])
+        total = checked_read(f'samples/{sid}/fragments/count.txt', 128).strip()
+        flags = checked_read(f'samples/{sid}/alignment/flagstat.txt').decode()
+        alignments = re.search(r'^(\d+) \+ 0 in total\b', flags, re.M)
+        duplicates = re.search(r'^(\d+) \+ 0 duplicates\b', flags, re.M)
+        if (str(count) != row['effective_fragments'] or total != str(count).encode()
+                or not alignments or int(alignments[1]) != count * 2
+                or not duplicates or int(duplicates[1]) != library['marked_fragments'] * 2):
+            raise ValueError('宿主重复处理与 BAM、片段表或质控统计不一致。')
+    return data
+
+
 def receive_results(root, remote, *, complete=False, expected=None, registration_id=None, peak_plan=None):
     metadata = delivery_metadata(remote)
     checksums = delivery_checksums(metadata['SHA256SUMS'])
@@ -303,7 +366,8 @@ def receive_results(root, remote, *, complete=False, expected=None, registration
     first_pass_run = getattr(remote, 'first_pass_run', '')
     target, files = display_rows(samples, manifest, limit=2 * DISPLAY_LIMIT if first_pass_run else DISPLAY_LIMIT)
     paired = len(samples) == 2
-    peak_settings = {}
+    peak_settings, peak_proof, registration, processing = {}, {}, {}, {}
+    qc = read_rows(metadata['qc.tsv'], TABLES['qc.tsv'], 'qc.tsv')
     if peak_plan or PEAK_SETTING_RECORD in checksums:
         raw = remote.read(PEAK_SETTING_RECORD, 65536)
         proof = json.loads(raw)
@@ -314,10 +378,12 @@ def receive_results(root, remote, *, complete=False, expected=None, registration
                 or not re.fullmatch(r'[0-9a-f]{64}', str(proof.get('peak_setting_revision')))
                 or peak_plan and any(proof[k] != peak_plan[k] for k in ('peak_mode', 'peak_setting_revision'))):
             raise ValueError('交付的找峰设置与已确认的首算计划不一致。')
+        peak_proof = proof
         for row in files:
             if row['kind'] in PEAK_KINDS.values():
                 peak_set = row['peak_set_id']
-                measured = peak_settings[peak_set] = peak_parameters(remote, peak_set)
+                bams = (target, row['control_id']) if PROCESSING_RECORD in checksums else None
+                measured = peak_settings[peak_set] = peak_parameters(remote, peak_set, expected_bams=bams)
                 if not confirmed_peak_matches(measured, proof['peak_mode']):
                     raise ValueError('实际 MACS3 峰型或阈值与首算确认的设置不一致。')
     if registration_id or FIRST_PASS_RECORD in checksums:
@@ -325,13 +391,22 @@ def receive_results(root, remote, *, complete=False, expected=None, registration
         record = json.loads(proof)
         target_row = next(row for row in samples if row['role'] == 'target')
         control_batch = next((row.get('batch') for row in samples if row['role'] == 'igg'), '')
-        required = dict(stage='fastq' if paired else 'bam', target=target, control=target_row['control_id'],
+        required = dict(target=target, control=target_row['control_id'],
                         batch=target_row.get('batch'), control_batch=control_batch, reference=target_row['reference'])
+        stages = ('fastq', 'paired_bam') if paired else ('bam', 'fastq')
         if (hashlib.sha256(proof).hexdigest() != checksums.get(FIRST_PASS_RECORD)
                 or not isinstance(record, dict) or any(record.get(k) != v for k, v in required.items())
+                or record.get('stage') not in (stages if 'processing_revision' in record else stages[:1])
+                or peak_plan and record['stage'] != peak_plan.get('stage', record['stage'])
+                or 'version_of' in record and (not record.get('processing_revision')
+                    or not re.fullmatch(re.escape(target) + r'-[0-9a-f]{12}', str(record['version_of'])))
+                or peak_plan and record.get('version_of') != peak_plan.get('version_of')
                 or not re.fullmatch(r'[0-9a-f]{64}', str(record.get('registration_id')))
                 or (registration_id and record['registration_id'] != registration_id)):
             raise ValueError('首算交付与已确认的输入、测序批次或计算方式不一致。')
+        registration = record
+    if PROCESSING_RECORD in checksums or 'processing_revision' in registration or peak_plan and 'duplicate_mode' in peak_plan:
+        processing = verified_processing(remote, checksums, qc, registration, peak_proof, peak_plan)
     if expected is not None:
         target_row = next(row for row in samples if row['role'] == 'target')
         if (target, target_row['control_id'], target_row['reference']) != expected:
@@ -360,6 +435,14 @@ def receive_results(root, remote, *, complete=False, expected=None, registration
               'retained': retained_on_supercomputer(samples, manifest, checksums, remote)}
     if first_pass_run:
         source['first_pass_run'] = first_pass_run
+    if processing:
+        source['processing'] = processing
+        if 'job_id' in registration:
+            if not re.fullmatch(r'[1-9]\d{0,19}', str(registration['job_id'])):
+                raise ValueError('首算交付中的作业号无效。')
+            source['first_pass_job_id'] = str(registration['job_id'])
+        if 'version_of' in registration:
+            source['version_of'] = registration['version_of']
     if paired and PAIRING_RECORD in checksums:
         evidence = remote.read(PAIRING_RECORD, 65536)
         record = json.loads(evidence)
@@ -413,14 +496,18 @@ def receive_results(root, remote, *, complete=False, expected=None, registration
                           ('peak_set', 'sample_id', 'peak_count', 'fragments_in_peaks', 'effective_fragments', 'frip'), 'peak_qc.tsv')
     peak_qc = [{**row, 'peak_set_id': row['peak_set'], 'overlapping_fragments': row['fragments_in_peaks'],
                 'total_fragments': row['effective_fragments']} for row in peak_rows]
-    track_script = remote.read('provenance/scripts/sample.sh', TABLE_LIMIT).decode('utf-8')
-    track_line = next((line for line in track_script.splitlines() if line.strip().startswith('bamCoverage ')), '')
-    track_bins = re.search(r'--binSize\s+(\d+)\b', track_line)
-    if not track_bins or not re.search(r'--normalizeUsing\s+CPM\b', track_line):
-        raise ValueError('超算 BigWig 缺少可核对的分箱及 CPM 参数')
+    if not processing:
+        track_script = remote.read('provenance/scripts/sample.sh', TABLE_LIMIT).decode('utf-8')
+        track_line = next((line for line in track_script.splitlines() if line.strip().startswith('bamCoverage ')), '')
+        track_bins = re.search(r'--binSize\s+(\d+)\b', track_line)
+        if not track_bins or not re.search(r'--normalizeUsing\s+CPM\b', track_line):
+            raise ValueError('超算 BigWig 缺少可核对的分箱及 CPM 参数')
     for row in files:
         if row['kind'] == 'coverage':
-            row.update(normalization='CPM', bin_bp=track_bins[1])
+            if processing:
+                row.update(processing['libraries'][row['sample_id']])
+            else:
+                row.update(normalization='CPM', bin_bp=track_bins[1])
         elif row['kind'] in PEAK_KINDS.values():
             peak_set = row['peak_set_id']
             row.update(peak_settings.get(peak_set) or peak_parameters(remote, peak_set))
@@ -436,7 +523,6 @@ def receive_results(root, remote, *, complete=False, expected=None, registration
         (folder / reference).write_bytes(reference_bytes)
         source_manifest = PACKAGE_REPORTS['source_manifest'][1]
         (folder / source_manifest).write_bytes(metadata['run_manifest.tsv'])
-        qc = read_rows(metadata['qc.tsv'], TABLES['qc.tsv'], 'qc.tsv')
         context_fields = ('cell_type', 'target', 'antibody', 'condition', 'biological_replicate', 'notes')
         write_table(folder, 'samples.tsv', samples, 'batch', 'layout',
                     *(key for key in context_fields if any(key in row for row in samples)))

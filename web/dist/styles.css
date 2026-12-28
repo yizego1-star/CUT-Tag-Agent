@@ -27,6 +27,7 @@ h3 { font-size: 14px; font-weight: 600; }
 .muted, .field-help, .source-note, .table-note { color: var(--muted); }
 .skip-link { position: fixed; left: 12px; top: -60px; z-index: 20; padding: 8px 12px; background: #fff; border: 1px solid var(--accent); }
 .skip-link:focus { top: 12px; }
+.skip-link:not(:focus) { clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; padding: 0; }
 .app-shell { min-height: 100vh; }
 .sidebar { position: fixed; inset: 0 auto 0 0; width: 200px; border-right: 1px solid var(--line); background: var(--soft); padding: 26px 12px; }
 .brand { display: block; margin: 0 12px 31px; color: var(--ink); font-size: 20px; font-weight: 650; text-decoration: none; letter-spacing: -.4px; }
@@ -292,14 +293,22 @@ summary { padding: 12px 0; color: var(--accent); font-size: 13px; }
 }
 .sample-context-fields label { display: grid; align-content: start; gap: 4px; min-width: 0; font-weight: 550; }
 .sample-context-fields small { color: var(--muted); overflow-wrap: anywhere; font-weight: 400; }
-.sample-context-fields :is(input, textarea) {
+.sample-context-fields :is(input, textarea, select) {
   width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 4px;
   font: inherit; font-weight: 400; color: var(--ink); background: #fff;
 }
 .sample-context-fields textarea { resize: vertical; }
-.sample-context-fields :is(input, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sample-context-fields :is(input, textarea, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .sample-context-notes { grid-column: 1 / -1; }
-#igg-pairing .sample-context-fields { grid-template-columns: 1fr; }
+#igg-pairing .sample-context-fields { grid-template-columns: repeat(auto-fit,minmax(min(255px, 100%), 1fr)); }
+#igg-pairing .field-help { margin-top: 6px; }
+#first-pass-settings { margin-top: 14px; min-width: 0; }
+#first-pass-settings legend { margin-bottom: 0; }
+#spikein-fields { margin-top: 12px; padding: 4px 12px 11px; background: var(--soft); border-radius: 6px; }
+#first-pass-preview details { margin-top: 6px; cursor: pointer; }
+.processing-note { margin: 10px 0; overflow-wrap: anywhere; }
+.processing-note p + p { margin: 4px 0 0; }
+.processing-note summary { color: var(--accent); cursor: pointer; }
 .first-pass-options { padding: 0; border: 0; margin: 0 0 12px; }
 .first-pass-options legend { font-weight: 600; margin-bottom: 7px; }
 .first-pass-help, .first-pass-data { margin: 10px 0; }
@@ -619,3 +628,61 @@ html:has(.result-viewer[open]) { overflow: hidden; }
 #comparison-panel, #validation-panel { overflow-wrap: anywhere; }
 #comparison-panel .library-section-heading p { margin: 6px 0; }
 .library-sample .sample-verification { margin-bottom: 20px; }
+
+#track-comparison { width: 100%; min-height: 540px; display: block; border: 0; }
+#view-tracks:fullscreen, #view-tracks.track-expanded { padding: 20px; background: #fff; overflow: auto; }
+#view-tracks.track-expanded { position: fixed; inset: 0; z-index: 15; }
+@media (max-width: 540px) {
+  .sidebar nav { gap: 5px; overflow-x: auto; }
+  #view-tracks .page-heading, #view-samples .page-heading { flex-wrap: wrap; gap: 10px; }
+  #view-samples .page-heading .section-actions { justify-content: start; }
+  #view-tracks:fullscreen, #view-tracks.track-expanded { padding: 10px; }
+}
+#import-fields > fieldset { padding: 0; margin: 14px 0; border: 0; min-width: 0; }
+.sample-context-fields select, #import-entry select {
+  min-width: 0; background: #fff; color: var(--ink); font: inherit; font-weight: normal;
+  border: 1px solid #c4ccd4; border-radius: 4px; width: 100%; padding: 7px 8px;
+}
+#import-entry input[readonly], #import-entry input:disabled { background: var(--soft); color: #617486; }
+#import-preview { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 12px; }
+#import-preview .table-wrap { max-height: min(34vh, 350px); margin-block: 8px; }
+#import-preview table { table-layout: fixed; width: 100%; min-width: 0; white-space: normal; }
+#import-preview th, #import-preview td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+#import-preview th:first-child { width: 28%; }
+#import-preview th:nth-child(2) { width: 72px; }
+#import-status { overflow-wrap: anywhere; }
+
+/* Matched, versioned analysis and study results */
+.matched { min-width: 0; }
+.matched-strip {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  border: 1px solid var(--line); border-radius: 9px; background: #eff6f8; margin: 18px 0; overflow: hidden;
+}
+.matched-strip > span { padding: 15px 13px; color: #435c6a; font-size: 13px; line-height: 1.55; }
+.matched-strip b { display: block; color: #105579; margin-bottom: 4px; font-size: 15px; }
+.matched-strip.counts b { font-size: 21px; font-variant-numeric: tabular-nums; }
+.matched-top, .matched-options { display: grid; align-items: end; gap: 12px 20px; }
+.matched-top { grid-template-columns: minmax(170px, 0.4fr) 1fr; margin: 20px 0 14px; }
+.matched-top > div { align-self: center; }
+.matched-options { grid-template-columns: minmax(0,2fr) minmax(160px,1fr); }
+.matched form label:not(.difference-confirm) { display: grid; gap: 7px; font-size: 14px; color: var(--ink); min-width: 0; }
+.matched select, .matched input:not([type=checkbox]) { width: 100%; min-width: 0; }
+.matched fieldset { min-width: 0; padding: 14px 16px; margin: 12px 0; border: 1px solid var(--line); border-radius: 8px; }
+.matched fieldset.is-selected { border-color: #8fb8cd; }
+.matched legend { font-weight: 650; color: #114d6b; padding: 0 6px; max-width: 100%; }
+.matched input[readonly] { background-color: var(--soft); color: var(--muted); }
+.matched-help, .matched-file { border-bottom: 1px solid var(--line); padding: 10px 0; }
+.matched-help summary, .matched-file summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.matched-file summary span { color: var(--muted); font-weight: 400; }
+.matched h3, .matched h4, #matched-actions > :not(:first-child) { margin-top: 18px; }
+.matched .library-files { gap: 8px 16px; }
+.matched .library-files b { font-size: 14px; min-width: 40px; }
+@media (max-width: 660px) {
+  .matched-top, .matched-options { grid-template-columns: minmax(0, 1fr); }
+  .matched-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .matched-strip > span { padding: 10px; }
+  .matched fieldset { padding: 10px; }
+}
+@media (min-width: 1160px) {
+  .matched .design-fields { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}

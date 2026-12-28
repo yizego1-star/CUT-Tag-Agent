@@ -204,7 +204,8 @@ class SlurmRerun:
         if p.get('publish_delivery') is True or read_config(self.root).get('publish_delivery') is True:
             publisher = Path(__file__).resolve().parents[1] / 'tools/slurm_publish_delivery.py'
             args.append(base64.b64encode(publisher.read_bytes()).decode())
-        answer = self.ssh(SUBMIT, args, data=data).decode().strip()
+        # Large reference bundles travel on stdin and can exceed the short control timeout.
+        answer = self.ssh(SUBMIT, args, data=data, **({'timeout': 300} if p.get('matched') else {})).decode().strip()
         if answer == 'RECOVERING':
             raise ConnectionUnavailable('正在核对原提交的 Slurm 作业编号。')
         if not re.fullmatch(r'[1-9]\d*', answer):

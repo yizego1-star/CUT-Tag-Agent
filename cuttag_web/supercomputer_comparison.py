@@ -187,8 +187,8 @@ def delivery(package, read_experiment):
     reference_row = package.manifest.get(('', 'chrom_sizes', reference))
     if (not reference_row or value(peak, 'peak_set_id') != 'without_IgG' or value(peak, 'control_id')
             or any(not value(peak, key) for key in ('peak_mode', 'qvalue', 'tool_version'))
-            or value(coverage, 'normalization') != 'CPM' or not value(coverage, 'bin_bp')):
-        raise ValueError('交付包需要同口径的无 IgG 峰、CPM 轨道和参考。')
+            or value(coverage, 'normalization') not in ('CPM', 'Spike-in') or not value(coverage, 'bin_bp')):
+        raise ValueError('交付包需要同口径的无 IgG 峰、覆盖轨道和参考。')
     sizes = package.file_path(reference_row)
     if not sizes.is_file() or not 0 < sizes.stat().st_size <= 2 * 1024 * 1024:
         raise ValueError('交付包的参考长度文件尚未验收。')
@@ -205,7 +205,8 @@ def delivery(package, read_experiment):
     target_name = value(experiment, 'target') or value(sample, 'target')
     condition = value(experiment, 'condition') or value(sample, 'condition')
     peak_settings = (hashlib.sha256(sizes.read_bytes()).hexdigest(), value(peak, 'peak_mode'),
-                     float(peak['qvalue']), peak['tool_version'], int(coverage['bin_bp']))
+                     float(peak['qvalue']), peak['tool_version'], int(coverage['bin_bp']),
+                     value(peak, 'broad_cutoff'), value(coverage, 'normalization'), value(coverage, 'duplicate_mode'))
     return {
         'package_id': package.id,
         'slurm': settings,

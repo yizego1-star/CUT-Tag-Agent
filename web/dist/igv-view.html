@@ -8,9 +8,71 @@
   <script type="module" src="/igv-view.js"></script>
 </head>
 <body>
+  <form id="compare-form" hidden>
+    <details id="track-picker" open>
+      <summary>选择轨道 <span id="track-count"></span></summary>
+      <div class="picker-grid">
+        <section>
+          <div class="row">
+            <input id="track-search" type="search" placeholder="搜索样本、靶点或批次" aria-label="筛选样本">
+            <button type="button" id="track-refresh">刷新列表</button>
+          </div>
+          <div id="track-choices" aria-label="已核验轨道"></div>
+        </section>
+        <section>
+          <div class="row"><strong>从上到下的显示顺序</strong><button type="button" id="track-clear">清空选择</button></div>
+          <div id="selected-tracks"></div>
+        </section>
+      </div>
+      <p class="muted" id="track-help">可选择目标和 IgG。更改轨道名称、颜色与顺序只影响本次看图。</p>
+      <div id="track-notes" class="warning" role="status"></div>
+    </details>
+    <fieldset id="track-options">
+      <div class="options-grid">
+        <label>共同位点<input id="track-locus" required maxlength="128" placeholder="基因名或 chr:start-end" autocomplete="off"></label>
+        <label>信号纵轴<select id="track-scale">
+          <option value="matched">同单位、分箱和处理方式共用</option>
+          <option value="target">同靶点内共用</option>
+          <option value="independent">各轨道独立</option>
+        </select></label>
+        <label>候选峰<select id="track-peaks">
+          <option value="none">仅看信号</option><option value="auto">优先带 IgG 的峰</option>
+          <option value="baseline">无 IgG 找峰</option><option value="controlled">带 IgG 找峰</option>
+          <option value="both">两套峰都看</option>
+        </select></label>
+        <button type="submit" id="track-draw" class="primary" disabled>比较轨道</button>
+      </div>
+      <div class="row presets">
+        <div id="track-presets"></div>
+        <div id="track-genes-label">
+          <label><input type="checkbox" id="track-genes" checked> 基因注释</label>
+          <select id="track-gene-set" aria-label="基因注释集">
+            <option value="select">RefSeq Select</option><option value="all">RefSeq All</option>
+          </select>
+          <select id="track-gene-position" aria-label="注释位置"><option value="last">放在底部</option></select>
+        </div>
+      </div>
+      <details id="track-highlight"><summary>标出关注区间（可选）</summary>
+        <label>每行一个区间，例 chr3:25440001-25450000<textarea id="track-ranges" rows="3" maxlength="1000"></textarea></label>
+      </details>
+    </fieldset>
+    <p id="track-error" class="warning" role="alert"></p>
+    <div id="track-exports" class="row" hidden>
+      <strong id="track-title"></strong>
+      <div><button type="button" id="track-png">下载 PNG</button> <button type="button" id="track-svg">下载 SVG</button></div>
+    </div>
+    <div id="track-key"></div>
+    <p class="warning" id="track-warnings"></p>
+  </form>
   <p id="igv-guide" hidden></p>
   <nav id="igv-loci" aria-label="快捷区间" hidden></nav>
   <p id="igv-status" role="status">正在载入本地轨道…</p>
+  <details id="peak-rules" hidden>
+    <summary>峰识别标准</summary>
+    <p>BigWig 的高度表示覆盖信号。峰轨道的色条来自找峰软件输出的 BED 区间。缩放、改纵轴或圈选区域都不会重新找峰。</p>
+    <ul id="peak-rule-list"></ul>
+    <p>q 值用于控制多重检验的假发现率。宽峰另有较宽松的阈值，用于连接强信号周围的弱区域。带 IgG 和无 IgG 两套峰都来自目标样本。</p>
+  </details>
   <div id="igv-browser"></div>
 </body>
 </html>

@@ -6,7 +6,7 @@ import re
 import shlex
 from pathlib import Path, PurePosixPath
 
-from tools.slurm_fastq_worker import bam_input_name, history_folder_matches
+from tools.slurm_fastq_worker import PROCESSING_RECORD, bam_input_name, history_folder_matches
 
 from .result_packages import IDENTIFIER, TABLES, ResultPackage, value
 from .supercomputer_files import SSHUnavailable, configured_path, read_config
@@ -19,6 +19,8 @@ from .supercomputer_rerun import RUN_ID, SlurmRerun, package_profile, profile
 
 PAIRED_BAM = 'paired_bam'
 SAMPLE_NAME = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,107}'
+# A generated <sample>.R1.clean_fastqc.html must also fit a 120-character delivery path component.
+NEW_SAMPLE_LIMIT = 120 - len('.R1.clean_fastqc.html')
 
 
 def configured_samples(root):
@@ -116,8 +118,11 @@ def plan_inputs(root, sample_id=None, stored=None):
 
 def sample_input(root, settings, row, saved=None):
     item = {'sample_id': row['sample_id'], 'control_id': row.get('control_id') or settings.get('control_id'),
+            'batch': row.get('batch') or settings.get('batch') or '',
             'reference': row.get('reference') or settings.get('reference'), 'can_start': False}
     option = peak_option(settings, row, saved)
+    # A missing default control only blocks the legacy fixed pair, not explicit registration.
+    item['can_configure'] = bool(option or not (row.get('start_block') or row.get('required_setting')))
     if option:
         item['peak_setting'] = option
     try:
@@ -125,6 +130,8 @@ def sample_input(root, settings, row, saved=None):
         item['can_start'] = True
     except ValueError as exc:
         item['issue'] = str(exc)
+        if item['can_configure'] and not item['control_id'] and not option:
+            item['issue'] = '请选择是否使用匹配 IgG，再核对输入和设置。'
     except (OSError, KeyError, TypeError):
         item['issue'] = '待核对超算计算配置'
     return item
@@ -143,6 +150,7 @@ def can_add_igg(package, sample_id):
         and re.fullmatch(RUN_ID, source.get('first_pass_run', ''))
         and len(package.targets()) == 1 and (sample_id,) in package.samples
         and 'igg' not in package.pair(sample_id)
+        and not source.get('processing')
         and {'bam', 'bai', 'fragments'} <= set(package.retained_kinds(sample_id))
     )
 
@@ -263,6 +271,20 @@ def find_existing_delivery(root, remote, plan):
             target = next((row for row in samples if row['role'].lower() == 'target' and row['sample_id'] == plan['target']), None)
             if not target:
                 continue
+            if plan.get('registration_id'):
+                record = FIRST_PASS_RECORD
+                if source.file_sizes([record]):
+                    content = source.read(record, 65536)
+                    checksums = delivery_checksums(source.read('SHA256SUMS', TABLE_LIMIT))
+                    if hashlib.sha256(content).hexdigest() != checksums.get(record):
+                        raise ValueError('首算登记记录未通过校验。')
+                    if json.loads(content).get('registration_id') == plan['registration_id']:
+                        return receive_results(root, source, complete=True, expected=expected_delivery(plan),
+                                               registration_id=plan['registration_id'],
+                                               peak_plan=plan if 'peak_mode' in plan else None)
+                if not plan.get('version_of'):
+                    failures.append('已有同名原始交付，请刷新同步后从样本页核对')
+                continue
             if plan.get('peak_mode'):
                 if ((target.get('igg_sample_id'), target.get('reference_id'), target.get('batch')) !=
                         (plan['control'], plan['reference'], plan['batch'])):
@@ -277,18 +299,6 @@ def find_existing_delivery(root, remote, plan):
                     return receive_results(root, source, complete=True, expected=expected_delivery(plan), peak_plan=plan)
                 if any(not confirmed_peak_matches(peak_parameters(source, k), plan['peak_mode']) for k in ('without_IgG', 'with_IgG')):
                     continue
-            if plan.get('registration_id'):
-                record = FIRST_PASS_RECORD
-                if source.file_sizes([record]):
-                    content = source.read(record, 65536)
-                    checksums = delivery_checksums(source.read('SHA256SUMS', TABLE_LIMIT))
-                    if hashlib.sha256(content).hexdigest() != checksums.get(record):
-                        raise ValueError('首算登记记录未通过校验。')
-                    if json.loads(content).get('registration_id') == plan['registration_id']:
-                        return receive_results(root, source, complete=True, expected=expected_delivery(plan),
-                                               registration_id=plan['registration_id'])
-                failures.append('已有同名原始交付，请刷新同步后从样本页核对')
-                continue
             if plan.get('pairing_id'):
                 if ((target.get('igg_sample_id'), target.get('reference_id'), target.get('batch'))
                         != (plan['control'], plan['reference'], plan['batch']) or not source.file_sizes([PAIRING_RECORD])):
@@ -363,6 +373,10 @@ class FastqJob(SlurmRerun):
         if self.plan.get('publish_delivery'):
             receipt['publication'] = self.check_publication(job_id)
         remote = FirstPassResults(self.root, self.plan['run_id'], checksums)
+        if 'duplicate_mode' in self.plan:
+            proof = remote.read(PROCESSING_RECORD, 65536)
+            if hashlib.sha256(proof).hexdigest() != receipt.get('processing_sha256'):
+                raise ValueError('宿主重复处理和轨道缩放记录与 Slurm 回执不一致。')
         result = receive_results(self.root, remote, complete=True, expected=expected_delivery(self.plan),
                                  registration_id=self.plan.get('registration_id'), peak_plan=self.plan if 'peak_mode' in self.plan else None)
         return {**result, 'receipt': receipt}

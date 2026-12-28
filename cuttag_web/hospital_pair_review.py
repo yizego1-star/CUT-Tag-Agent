@@ -64,7 +64,7 @@ def review_prompt(payload, adaptive=False, *, trial=False):
         return (
             '用中文复核一组 CUT&Tag 目标与匹配 IgG。baseline 是未使用 IgG 对照的目标峰，comparison 是使用 IgG 对照的目标峰；'
             '两套使用同一对双端片段。settings 是这次交付的实际参数。结合两套峰数、目标落峰比例和 IgG 落峰比例，说明信号保留和背景降低的取舍。'
-            'CPM 用于浏览。没有外标定量证据，实验背景以 experiment_context 为准。勿编造信息或据单个指标宣布科学验收。'
+            '轨道按 settings.normalization 缩放，用于浏览。跨样本外标可比性需另核对。实验背景以 experiment_context 为准。勿编造信息或据单个指标宣布科学验收。'
             '只输出含六项的 JSON 对象。action 填 keep 或 request_evidence。bin_size 填 null。assessment 和 reason 用中文。'
             'evidence_used 至少包含 baseline 和 comparison，可同时引用 settings 和 experiment_context。'
             f'{VERIFICATION_PROMPT}{missing}'
@@ -202,7 +202,7 @@ def validate_delivery(payload, adaptive=False):
     if (not isinstance(settings, dict) or set(settings) != {'bin_bp', 'qvalue', 'peak_mode', 'normalization', 'blacklist_applied'}
             or type(settings['bin_bp']) is not int or not 0 < settings['bin_bp'] <= 10000
             or type(settings['qvalue']) not in (int, float) or not 0 < settings['qvalue'] <= 1
-            or settings['peak_mode'] not in ('narrow', 'broad') or settings['normalization'] != 'CPM'
+            or settings['peak_mode'] not in ('narrow', 'broad') or settings['normalization'] not in ('CPM', 'Spike-in')
             or (settings['blacklist_applied'] is not None and type(settings['blacklist_applied']) is not bool)):
         raise ValueError('超算交付包的轨道或找峰参数无效')
     validate_metrics(payload['baseline'])

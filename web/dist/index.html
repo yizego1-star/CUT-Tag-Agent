@@ -7,7 +7,9 @@
   <title>分析工作台 · CUT&Tag</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/styles.css">
+  <script src="/matched.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/sample-import.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -17,13 +19,14 @@
       <nav aria-label="主导航">
         <button class="nav-item active" data-view="workspace" aria-current="page"><span data-icon="workspace"></span>分析工作台</button>
         <button class="nav-item" data-view="samples"><span data-icon="samples"></span>样本库</button>
+        <button class="nav-item" data-view="tracks"><span data-icon="tracks"></span>轨道比较</button>
         <button class="nav-item" data-view="history"><span data-icon="history"></span>运行记录</button>
         <button class="nav-item" data-view="settings"><span data-icon="settings"></span>接入设置</button>
       </nav>
     </aside>
     <main id="main-content" tabindex="-1">
       <section class="view" id="view-workspace" aria-labelledby="workspace-heading">
-        <div class="page-heading"><h1 id="workspace-heading">分析工作台</h1><div class="section-actions"><button class="button primary" data-go="differential">多样本差异分析</button><button class="button secondary" data-go="result-packages">导入计算结果</button></div></div>
+        <div class="page-heading"><h1 id="workspace-heading">分析工作台</h1><div class="section-actions"><button class="button primary" data-go="differential/matched">配对 IgG 全流程</button><button class="button secondary" data-go="differential">多样本差异分析</button><button class="button secondary" data-go="result-packages">导入计算结果</button></div></div>
         <div class="workspace-layout">
           <section class="task-section" id="workspace-task-panel" aria-labelledby="task-heading">
             <h2 id="task-heading"><label for="sample-select">选择样本</label></h2>
@@ -69,7 +72,11 @@
         <div id="rerun-results-content"></div>
       </section>
       <section class="view" id="view-samples" aria-labelledby="samples-heading" hidden>
-        <div class="page-heading"><h1 id="samples-heading">样本库</h1><button class="button secondary" type="button" data-go="result-packages">导入计算结果</button></div>
+        <div class="page-heading"><h1 id="samples-heading">样本库</h1><div class="section-actions">
+          <a class="button secondary" href="#tracks">多样本 IGV 比较</a>
+          <button class="button secondary" type="button" data-go="result-packages">导入计算结果</button>
+          <button class="button primary" type="button" data-import-samples>导入或更新样本</button>
+        </div></div>
         <nav class="library-views" aria-label="样本库分类"><a href="#samples">真实样本</a><a href="#sample-gaps">院内待补</a><a href="#comparisons" data-existing-comparisons hidden>双样本比较</a></nav>
         <p id="library-error" class="inline-error" role="alert" hidden></p>
         <section id="gaps-panel" hidden>
@@ -90,6 +97,14 @@
         </section>
         <section id="comparison-panel" hidden><div id="comparison-list"></div><section class="library-section" id="history-contrasts" hidden aria-label="可提交的比较"></section></section>
         <div id="samples-content"><p class="muted">正在读取样本…</p></div>
+      </section>
+      <section class="view" id="view-tracks" aria-labelledby="tracks-heading" hidden>
+        <div class="page-heading"><h1 id="tracks-heading">多样本 IGV 比较</h1>
+          <div class="section-actions"><a href="#result-packages">连接与同步</a>
+            <button class="button secondary" id="track-fullscreen" type="button">宽屏查看</button>
+          </div>
+        </div>
+        <iframe id="track-comparison" title="多样本同位点 IGV 轨道"></iframe>
       </section>
       <section class="view" id="view-differential" aria-labelledby="difference-heading" hidden>
         <div class="page-heading"><h1 id="difference-heading">多样本差异分析</h1><a class="text-button" href="#result-packages">连接与同步</a></div>
@@ -116,7 +131,7 @@
           <p id="supercomputer-delivery-directory" class="ssh-account" role="status"></p>
           <div class="ssh-form-actions" id="first-pass-login" hidden>
             <p id="first-pass-login-message" role="status"></p>
-            <button class="text-button" id="cancel-first-pass" type="button">取消首算</button>
+            <button class="text-button" id="return-first-pass" type="button">返回核对</button>
           </div>
           <form id="supercomputer-ssh-form" class="ssh-form" method="post" autocomplete="off">
             <label for="supercomputer-ssh-user" id="supercomputer-ssh-user-label" hidden>你的超算用户名</label>
@@ -330,6 +345,50 @@
       </footer>
     </form>
   </dialog>
+  <dialog class="sample-context" id="sample-import" aria-labelledby="sample-import-title">
+    <header class="library-section-heading sample-context-header">
+      <div><h2 id="sample-import-title">导入或更新样本</h2>
+        <p class="field-help">按测序名匹配。只更新本机样本表，原始数据和已交付结果保持不变。</p></div>
+      <button class="button secondary" id="import-close" type="button">关闭</button>
+    </header>
+    <form id="import-form">
+      <div class="sample-context-body">
+        <fieldset id="import-fields">
+          <div class="sample-context-checklist">
+            <label><input type="radio" name="method" value="single" checked>单个样本</label>
+            <label><input type="radio" name="method" value="sheet">批量导入</label>
+          </div>
+          <fieldset id="import-entry" class="sample-context-fields">
+            <label>测序样本名<input name="sample_id" maxlength="99" required placeholder="与 FASTQ 文件名前缀一致"></label>
+            <label>测序批次<input name="batch" maxlength="120" placeholder="如 E100"></label>
+            <label>样本角色<select name="role"><option value="target">目标样本</option><option value="igg">IgG 对照</option></select></label>
+            <label>靶点<input name="target" maxlength="120" placeholder="按实验记录填写"></label>
+            <label>实验编号<input name="alias" maxlength="120"></label>
+            <label>拟配对 IgG<input name="control_id" maxlength="99" placeholder="选填，提交前再核对"></label>
+            <label>细胞或组织来源<input name="cell_type" maxlength="120"></label>
+            <label>处理条件<input name="condition" maxlength="160"></label>
+            <label class="sample-context-notes">抗体与货号<input name="antibody" maxlength="160"></label>
+            <label>实验分组<input name="group" maxlength="120"></label>
+            <label>独立来源编号<input name="biological_replicate" maxlength="120"></label>
+            <label class="sample-context-notes">FASTQ 目录（选填）<input name="data_directory" maxlength="1024" placeholder="本项目内的超算绝对路径"></label>
+          </fieldset>
+          <fieldset id="import-sheet" class="sample-context-fields" hidden disabled>
+            <label class="sample-context-notes">选择样本表<input type="file" id="import-file" accept=".csv,.tsv,.xlsx,.txt"></label>
+            <p class="sample-context-notes">支持 Excel 首张工作表、CSV 和 TSV。最多 1 MB、1,000 行。<a download href="/api/library/template.csv">下载表头模板</a></p>
+            <label class="sample-context-notes">或从表格复制并粘贴（含表头）
+              <textarea rows="5" id="import-text" placeholder="测序样本名&#9;测序批次&#9;角色&#9;靶点"></textarea>
+            </label>
+          </fieldset>
+          <p class="field-help">新样本填写测序名、批次和靶点。对照可只填测序名、批次和 IgG 角色。更新时留空的字段会保留原值。</p>
+          <section id="import-preview" hidden aria-label="样本变更预览"></section>
+        </fieldset>
+      </div>
+      <footer class="sample-context-footer">
+        <p id="import-status" role="status" aria-live="polite"></p>
+        <div class="section-actions"><button id="import-apply" class="button primary" type="submit">预览变更</button></div>
+      </footer>
+    </form>
+  </dialog>
   <dialog class="sample-context" id="igg-pairing" aria-labelledby="igg-pairing-title">
     <header class="library-section-heading sample-context-header">
       <div><h2 id="igg-pairing-title">补充配对 IgG</h2><p id="igg-pairing-target" class="field-help"></p></div>
@@ -339,18 +398,44 @@
       <div class="sample-context-body">
         <fieldset id="igg-pairing-fields">
           <fieldset id="first-pass-options" class="first-pass-options" hidden>
-            <legend>这份样本有已确认的配对 IgG 吗？</legend>
+            <legend>本次找峰使用哪种对照？</legend>
             <div class="sample-context-checklist">
-              <label><input type="radio" name="mode" value="paired">有配对 IgG</label>
-              <label><input type="radio" name="mode" value="single">暂时没有 IgG</label>
+              <label><input type="radio" name="mode" value="paired">使用匹配 IgG</label>
+              <label><input type="radio" name="mode" value="single">不使用 IgG</label>
             </div>
           </fieldset>
-          <p class="first-pass-help" id="first-pass-help" hidden></p>
           <div id="igg-inputs" class="sample-context-fields">
-            <label>IgG 测序名<input name="control_id" maxlength="108" autocomplete="off" required autofocus></label>
-            <label class="sample-context-notes">IgG 在超算上的数据目录<input name="directory" maxlength="1024" autocomplete="off" required></label>
+            <label>IgG 对照样本<select name="control_choice" id="available-igg"></select></label>
+            <label id="manual-control">IgG 测序名<input name="control_id" maxlength="99" autocomplete="off" placeholder="输入实际测序名" required></label>
+            <label>IgG 的 FASTQ 目录<input name="directory" maxlength="1024" autocomplete="off" required></label>
           </div>
-          <p class="field-help" id="igg-files-help">填写存放这份 IgG 的两份 FASTQ 和对应 MD5 文件的目录。</p>
+          <p class="field-help" id="igg-files-help"></p>
+          <fieldset id="first-pass-settings" class="first-pass-options" hidden disabled>
+            <legend>处理设置</legend>
+            <div class="sample-context-fields">
+              <label>目标样本输入<select name="source" required>
+                <option value="fastq">双端 FASTQ</option><option value="bam">已有的历史 BAM</option>
+              </select></label>
+              <label>宿主重复片段<select name="duplicate_mode" required>
+                <option value="mark">标记并保留</option><option value="remove">移除宿主重复</option>
+              </select></label>
+              <label>覆盖轨道（25 bp）<select name="normalization" required>
+                <option value="CPM">CPM</option><option value="Spike-in">Spike-in 缩放</option>
+              </select></label>
+              <label>MACS3 峰型<select name="peak_mode" required>
+                <option value="">请选择峰型</option><option value="narrow" selected>窄峰</option><option value="broad">宽峰</option>
+              </select></label>
+            </div>
+            <p id="peak-threshold" class="field-help"></p>
+            <div id="spikein-fields" hidden>
+              <div class="sample-context-fields">
+                <label>目标有效外标片段数<input name="spike_target" type="number" min="1" max="10000000000" step="1" inputmode="numeric" required></label>
+                <label id="igg-spikein-field">IgG 有效外标片段数<input name="spike_igg" type="number" min="1" max="10000000000" step="1" inputmode="numeric" required></label>
+              </div>
+              <p class="field-help">按各文库已核实的外标计数分别缩放。系数为 10,000 ÷ 有效外标片段数。仅调整覆盖信号，找峰仍使用处理后的宿主 BAM。</p>
+            </div>
+          </fieldset>
+          <p class="first-pass-help field-help" id="first-pass-help" hidden></p>
           <div id="first-pass-history" class="sample-context-fields" hidden>
             <label>目标样本的历史比对目录<input name="history" maxlength="1024" autocomplete="off"></label>
           </div>
@@ -370,7 +455,7 @@
       <footer class="sample-context-footer">
         <p id="igg-pairing-status" role="status" aria-live="polite"></p>
         <div class="section-actions">
-          <button class="button secondary" type="submit" id="igg-pairing-check">核对文件</button>
+          <button class="button primary" type="submit" id="igg-pairing-check">核对文件和设置</button>
           <button class="button primary" type="submit" id="igg-pairing-submit" hidden disabled>确认配对并提交超算</button>
         </div>
       </footer>

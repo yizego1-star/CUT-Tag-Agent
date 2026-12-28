@@ -1,5 +1,6 @@
 """Use the verified CUT&Tag recipe in an independent Slurm directory."""
 import hashlib
+import io
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tokenize
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
@@ -75,6 +77,138 @@ bamCoverage -b "$bam" -o "$d/signal/$s.bw" --binSize 25 --normalizeUsing CPM --e
 '''
 
 
+PROCESSING_RECORD = 'provenance/processing.json'
+PROCESSING_KEYS = ('target', 'control', 'batch', 'reference', 'stage', 'peak_mode',
+                   'duplicate_mode', 'normalization', 'spikein_fragments')
+
+
+def processing_revision(plan):
+    """Bind the selected host policy and each library's independent scale to its identity."""
+    if plan.get('duplicate_mode') not in ('mark', 'remove') or plan.get('peak_mode') not in ('narrow', 'broad'):
+        raise ValueError('请选择标记或移除宿主重复，并选择窄峰或宽峰。')
+    if plan.get('normalization') not in ('CPM', 'Spike-in'):
+        raise ValueError('覆盖轨道请选择 CPM 或 Spike-in。')
+    ids = [sid for sid in (plan['target'], plan['control']) if sid]
+    counts = plan.get('spikein_fragments')
+    expected = set(ids) if plan['normalization'] == 'Spike-in' else set()
+    if (not isinstance(counts, dict) or set(counts) != expected
+            or any(type(n) is not int or not 0 < n <= 10**10 for n in counts.values())):
+        raise ValueError('Spike-in 需要每份文库各自的有效外标片段数（正整数）。CPM 请留空。')
+    record = {key: plan[key] for key in PROCESSING_KEYS}
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def coverage_settings(plan, sid):
+    processing_revision(plan)
+    if sid not in (plan['target'], plan['control']) or not sid:
+        raise ValueError('轨道与首算样本不匹配。')
+    fragments = plan['spikein_fragments'].get(sid)
+    return dict(duplicate_mode=plan['duplicate_mode'], normalization=plan['normalization'], bin_bp=25,
+                spikein_fragments=fragments, scale_factor=10000 / fragments if fragments else None)
+
+
+# The checked recipe supplies its filtered, paired host BAM. The new index,
+# fragment BED, QC and signal must all be derived from the same final alignments.
+HOST_RECIPE = r'''#!/bin/bash
+set -euo pipefail
+s=$1
+d="results/samples/$s"
+w="tmp/$s/host"
+mkdir -p "$w"
+bam="$d/alignment/$s.bam"
+[[ -s "$bam" && ! -L "$bam" ]]
+before=$(samtools view -c -f 64 "$bam")
+[[ "$before" -gt 0 && $(samtools view -c "$bam") -eq $((2*before)) ]]
+samtools sort -n -@ 2 -m 512M -T "$w/name" -u "$bam" |
+  samtools fixmate -m -u - - |
+  samtools sort -@ 2 -m 512M -T "$w/pos" -u - |
+  samtools markdup -c -s __REMOVE__ -T "$w/dup" - "$w/final.bam" 2> "$d/alignment/markdup.log"
+samtools quickcheck -v "$w/final.bam"
+mv -- "$w/final.bam" "$bam"
+samtools index -@ 2 "$bam" "$bam.bai"
+samtools flagstat "$bam" > "$d/alignment/flagstat.txt"
+samtools stats "$bam" > "$d/alignment/stats.txt"
+marked=$(samtools view -c -f 1088 "$bam")
+samtools sort -n -@ 2 -m 512M -T "$w/fragments" -o "$w/pairs.bam" "$bam"
+bedtools bamtobed -bedpe -i "$w/pairs.bam" |
+  awk 'BEGIN{OFS="\t"} $1!=$4 || $2<0 || $5<0 {exit 1} {s=($2<$5?$2:$5);e=($3>$6?$3:$6);if(e<=s || e-s>1000)exit 1;print $1,s,e}' |
+  LC_ALL=C sort -T "$w" -S 1G -k1,1 -k2,2n -k3,3n |
+  gzip -1c > "$d/fragments/$s.bed.gz"
+n=$(gzip -dc "$d/fragments/$s.bed.gz" | wc -l)
+[[ "$n" -gt 0 && $(samtools view -c -f 64 "$bam") -eq "$n" && $(samtools view -c "$bam") -eq $((2*n)) ]]
+echo "$n" > "$d/fragments/count.txt"
+printf '%d\t%d\t%d\n' "$before" "$n" "$marked" > "$w/counts.tsv"
+bamCoverage -b "$bam" -o "$d/signal/$s.bw" --binSize 25 __SCALE__ --extendReads --samFlagInclude 64 --exactScaling -p 4 > "$d/signal/bamCoverage.log" 2>&1
+[[ -s "$d/signal/$s.bw" ]]
+rm -- "$w/pairs.bam"
+'''
+
+
+def host_recipe(plan, sid, *, legacy=False):
+    settings = coverage_settings(plan, sid)
+    factor = settings['scale_factor']
+    scale = '--normalizeUsing CPM' if factor is None else f'--normalizeUsing None --scaleFactor {factor:.17g}'
+    recipe = HOST_RECIPE.replace('__REMOVE__', '-r' if settings['duplicate_mode'] == 'remove' else '').replace('__SCALE__', scale)
+    if legacy:  # Exact byte comparison for pre-upgrade deliveries.
+        return recipe
+    # deepTools 3 exposes --exactScaling. 4 no longer accepts this option.
+    probe = 'coverage_help=$(bamCoverage --help)\noptions=(-p 4)\nif [[ $coverage_help == *--exactScaling* ]]; then options+=(--exactScaling); fi\n'
+    return recipe.replace('bamCoverage -b', probe + 'bamCoverage -b').replace(' --exactScaling -p 4', ' "${options[@]}"')
+
+
+def apply_host_recipe(script):
+    """Replace just the coverage call in a version-checked recipe, in the private job copy."""
+    pattern = r'^[ \t]*bamCoverage[ \t]+[^\n]*--normalizeUsing[ \t]+CPM(?=[ \t]|$)[^\n]*$'
+    calls = re.findall(pattern, script, flags=re.MULTILINE)
+    if (len(calls) != 1 or calls[0].rstrip().endswith('\\')
+            or re.search(r'[;|`]|\&\&', calls[0]) or len(re.findall(r'\bbamCoverage[ \t]+', script)) != 1):
+        raise ValueError('原始覆盖轨道步骤无法与已核对的首算配方匹配。')
+    return re.sub(pattern, 'bash workflow/r2/host-"$s".sh "$s"', script, flags=re.MULTILINE)
+
+
+def spikein_labels(filename, script):
+    """Change report and plot labels only. Keep variable names, paths and commands intact."""
+    unit = re.compile(r'(?<![a-zA-Z0-9_.$/{-])CPM(?![a-zA-Z0-9_./}-])')
+    if filename == 'downstream.sh':
+        label = r"""(--(?:zLabel|yAxisLabel|plotTitle|regionsLabel)(?:=|[ \t]+))("[^"\n]*"|'[^'\n]*'|CPM\b)"""
+        return re.sub(label, lambda m: m[1] + unit.sub('Spike-in', m[2]), script)
+    if filename == 'package.py':
+        def labels():
+            for token in tokenize.generate_tokens(io.StringIO(script).readline):
+                if token.type in (tokenize.STRING, getattr(tokenize, 'FSTRING_MIDDLE', -1)):
+                    token = token._replace(string=unit.sub('Spike-in', token.string))
+                yield token
+        return tokenize.untokenize(labels())
+    return script
+
+
+def check_counts(mode, before, effective, marked):
+    if (any(type(n) is not int for n in (before, effective, marked))
+            or not 0 < effective <= before or not 0 <= marked <= effective
+            or mode == 'mark' and effective != before or mode == 'remove' and marked != 0):
+        raise ValueError('宿主重复处理与有效片段计数不一致。')
+
+
+def record_processing(job, plan, samples):
+    if processing_revision(plan) != plan.get('peak_setting_revision'):
+        raise ValueError('首算处理设置版本不一致。')
+    record = {key: plan[key] for key in (*PROCESSING_KEYS, 'peak_setting_revision')}
+    record['libraries'] = {}
+    provenance = job / 'results/provenance'
+    provenance.mkdir(exist_ok=True)
+    for sid in samples:
+        script = job / 'workflow/r2' / f'host-{sid}.sh'
+        if script.read_bytes() != host_recipe(plan, sid).encode():
+            raise ValueError('本次实际执行的轨道脚本与确认设置不一致。')
+        shutil.copyfile(script, provenance / script.name)
+        counts = (job / 'tmp' / sid / 'host/counts.tsv').read_text().split()
+        before, effective, marked = map(int, counts)
+        check_counts(plan['duplicate_mode'], before, effective, marked)
+        record['libraries'][sid] = dict(**coverage_settings(plan, sid), input_fragments=before,
+                                       effective_fragments=effective, marked_fragments=marked)
+    atomic_json(job / 'results' / PROCESSING_RECORD, record)
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with path.open('rb') as stream:
@@ -106,7 +240,7 @@ def single_target_recipe(filename, script):
             ('enumerate((t,c))', 'enumerate((t,))'),
             ('len(rows_at(out/"peak_qc.tsv"))==4', 'len(rows_at(out/"peak_qc.tsv"))==1'),
             ('f"目标文库 {t}；同批 IgG 对照 {c}。每组一份完整双端文库。"',
-             'f"目标文库 {t}。匹配 IgG 待确认。复用历史双端比对，按首包参数重新筛片段、找峰和绘制轨道。原工具版本见样本来源记录。"'),
+             'f"目标文库 {t}。本次未使用 IgG 对照。复用历史双端比对，按首包参数重新筛片段、找峰和绘制轨道。原工具版本见样本来源记录。"'),
             ('peaks across both sets', 'peaks in the measured set'),
         ),
     }
@@ -124,6 +258,15 @@ def prepare_recipes(job, project, plan):
         raise ValueError('首算找峰模式无效。')
     version = job / 'workflow/r2'
     version.mkdir(parents=True, exist_ok=True)
+    selected = 'duplicate_mode' in plan
+    single = stage == 'bam' or stage == 'fastq' and not plan.get('control')
+    if selected:
+        if processing_revision(plan) != plan.get('peak_setting_revision'):
+            raise ValueError('首算设置与审批版本不一致。')
+        for sid in filter(None, (plan['target'], plan['control'])):
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,107}', sid):
+                raise ValueError('首算样本名无效。')
+            (version / f'host-{sid}.sh').write_text(host_recipe(plan, sid), encoding='utf-8')
     for name, expected in RECIPES.items():
         path = checked_file(project, name)
         if path.stat().st_size > 32768:
@@ -178,10 +321,22 @@ def prepare_recipes(job, project, plan):
             if mode == 'broad':
                 script = script.replace('q ≤ 0.05。', '使用宽峰，强信号 q ≤ 0.05，宽峰区域 q ≤ 0.10。')
                 script = script.replace('在峰顶附近 200 bp', '在宽峰区间中心的 200 bp')
-        if stage == 'bam':
-            script = BAM_SAMPLE_RECIPE if filename == 'sample.sh' else single_target_recipe(filename, script)
-        elif stage == PAIRED_BAM and filename == 'sample.sh':
-            (version / 'sample-bam.sh').write_text(BAM_SAMPLE_RECIPE, encoding='utf-8')
+        if single:
+            if filename == 'sample.sh':
+                if stage == 'bam':
+                    script = BAM_SAMPLE_RECIPE
+            else:
+                script = single_target_recipe(filename, script)
+                if stage == 'fastq':
+                    script = script.replace('复用历史双端比对，按首包参数重新筛片段、找峰和绘制轨道。原工具版本见样本来源记录。',
+                                            '从原始双端 FASTQ 质控和比对，筛片段、找峰和绘制轨道。')
+        if stage == PAIRED_BAM and filename == 'sample.sh':
+            bam_script = apply_host_recipe(BAM_SAMPLE_RECIPE) if selected else BAM_SAMPLE_RECIPE
+            (version / 'sample-bam.sh').write_text(bam_script, encoding='utf-8')
+        if selected and filename == 'sample.sh':
+            script = apply_host_recipe(script)
+        if selected and plan['normalization'] == 'Spike-in':
+            script = spikein_labels(filename, script)
         (version / filename).write_text(script, encoding='utf-8')
 
 
@@ -334,7 +489,9 @@ def main():
 
     if stage == 'bam' and plan['control']:
         raise ValueError('本入口只接收一份历史目标 BAM')
-    samples = (plan['target'],) if stage == 'bam' else (plan['target'], plan['control'])
+    if stage == PAIRED_BAM and not plan['control']:
+        raise ValueError('配对首算缺少 IgG。')
+    samples = (plan['target'], plan['control']) if plan['control'] else (plan['target'],)
     if len(set(samples)) != len(samples) or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,107}', s) for s in samples):
         raise ValueError('目标与 IgG 样本名无效')
     inputs = {}
@@ -378,7 +535,7 @@ def main():
         variables['BAM_HISTORY_SOURCE'] = prepare_bam_source(job, data, plan)
         variables['BAM_INPUT'] = str(Path(variables['BAM_HISTORY_SOURCE']) / bam_input_name(
             plan['target'], plan.get('bam_kind', 'sorted')))
-    if stage == PAIRED_BAM:
+    if plan.get('pairing_id'):
         atomic_json(job / 'results/provenance/igg_pairing.json', {
             key: plan[key] for key in ('pairing_id', 'paired_source', 'paired_source_digest', 'target',
                                        'control', 'control_batch', 'control_data', 'reads')
@@ -387,6 +544,11 @@ def main():
         destination = job / 'results/provenance'
         destination.mkdir(exist_ok=True)
         record = {key: plan[key] for key in ('registration_id', 'target', 'control', 'batch', 'reference', 'stage', 'reads')}
+        if 'version_of' in plan:
+            record['version_of'] = plan['version_of']
+        if 'duplicate_mode' in plan:
+            record['processing_revision'] = plan['peak_setting_revision']
+            record['job_id'] = job_id
         atomic_json(destination / 'first_pass.json', {**record, 'control_batch': plan.get('control_batch', '')})
     prepare_recipes(job, project, plan)
     # The FASTA is opened read-only with an existing index. SQLite and the
@@ -411,6 +573,8 @@ def main():
             tasks.append(workers.submit(run_step, job, variables, recipe, f'{sample}.log', sample))
         for task in tasks:
             task.result()
+    if 'duplicate_mode' in plan:
+        record_processing(job, plan, samples)
     atomic_json(job / 'progress.json', {'phase': 'downstream', 'job_id': job_id})
     run_step(job, variables, 'downstream.sh', 'downstream.log')
 
@@ -425,12 +589,14 @@ def main():
         'reference': plan['reference'], 'source_job': plan['slurm']['source_job'], 'exit_code': 0,
         'recipe_sha256': RECIPES, 'metadata_sha256': {name: sha256(results / name) for name in TABLES},
     }
-    if stage == PAIRED_BAM:
+    if plan.get('pairing_id'):
         receipt['pairing_id'] = plan['pairing_id']
     if 'registration_id' in plan:
         receipt['registration_id'] = plan['registration_id']
     if 'peak_mode' in plan:
         receipt.update(peak_mode=plan['peak_mode'], peak_setting_revision=plan['peak_setting_revision'])
+    if 'duplicate_mode' in plan:
+        receipt['processing_sha256'] = sha256(results / PROCESSING_RECORD)
     atomic_json(job / 'receipt.json', receipt)
     atomic_json(job / 'progress.json', {'phase': 'complete', 'job_id': job_id})
     print(f'Slurm {job_id} complete. {len(files)} files checksummed.', flush=True)

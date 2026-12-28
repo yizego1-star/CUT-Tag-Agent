@@ -110,9 +110,11 @@ def register(root, record, *, runner=None):
                        if row['sample_id'] == sid and row['peak_set_id'] == 'without_IgG')
         original_track = package.manifest[sid, 'coverage', ref]
         original_peak = package.manifest[sid, 'baseline_peaks', ref]
-        add('coverage', f'{sid}.bw', sid, normalization=original_track['normalization'], bin_bp=original_track['bin_bp'])
+        add('coverage', f'{sid}.bw', sid, **{key: original_track.get(key, '') for key in (
+            'normalization', 'bin_bp', 'duplicate_mode', 'spikein_fragments', 'scale_factor', 'input_fragments',
+            'effective_fragments', 'marked_fragments')})
         add('baseline_peaks', f'{sid}.bed', sid, peak_set_id='without_IgG',
-            **{key: original_peak[key] for key in ('peak_mode', 'qvalue', 'tool_version')})
+            **{key: original_peak.get(key, '') for key in ('peak_mode', 'qvalue', 'tool_version', 'broad_cutoff')})
         add('tss_heatmap', f'{sid}.tss.png', sid)
 
     remote = RemoteDirectory(root, f'{runner.directory}/results')

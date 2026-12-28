@@ -3,8 +3,8 @@ args <- commandArgs(trailingOnly=TRUE)
 read <- function(path) read.delim(path, check.names=FALSE, stringsAsFactors=FALSE, quote="", colClasses="character", na.strings=NULL)
 write <- function(df, path) write.table(df, file=file.path("results", path), quote=FALSE, sep="\t", row.names=FALSE, na="NA")
 suppressPackageStartupMessages(library(DESeq2))
-suppressPackageStartupMessages(library(clusterProfiler))
-if (args[1] == "check") {
+if (args[1] %in% c("go", "check")) suppressPackageStartupMessages(library(clusterProfiler))
+if (args[1] %in% c("check", "check-paired")) {
   writeLines(capture.output(sessionInfo()), "results/R_session.txt")
   quit()
 }
@@ -29,6 +29,10 @@ if (args[1] == "peaks") {
   write(data.frame(peak_id=matrix$peak_id, baseMean=tab$baseMean, log2FC=tab$log2FoldChange,
                    lfcSE=tab$lfcSE, pvalue=tab$pvalue, fdr=tab$padj), "diff_peaks.tsv")
   write(data.frame(sample_id=colnames(dds), size_factor=sizeFactors(dds)), "size_factors.tsv")
+  normalized <- DESeq2::counts(dds, normalized=TRUE)
+  stopifnot(identical(colnames(normalized), samples$sample_id), identical(rownames(normalized), matrix$peak_id),
+            all(is.finite(normalized)), all(normalized >= 0))
+  write(data.frame(peak_id=matrix$peak_id, normalized, check.names=FALSE), "normalized_counts.tsv")
 } else if (args[1] == "go") {
   sets <- strsplit(readLines("tmp/go.gmt", warn=FALSE), "\t", fixed=TRUE)
   term <- vapply(sets, `[`, character(1), 1L)

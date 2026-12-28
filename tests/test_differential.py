@@ -69,6 +69,22 @@ class DifferentialTests(unittest.TestCase):
     def plan(self, request):
         return differential.plan(self.root, request, self.app.comparison_experiment)
 
+    def test_version_trials_do_not_change_differential_inputs_or_allow_mixed_duplicate_policies(self):
+        with patch.object(differential, 'package_ids', return_value=['trial']), \
+                patch.object(differential, 'ResultPackage') as package, \
+                patch.object(differential, 'delivery') as read:
+            package.return_value.supercomputer = {'version_of': 'original'}
+            differential.inventory(self.root, self.app.comparison_experiment)
+            read.assert_not_called()
+        samples = differential.confirmed_samples(self.root, self.request['samples'], self.app.comparison_experiment)
+        for mode in ('mark', 'remove'):
+            selected = [dict(row, duplicate_mode=mode) for row in samples]
+            self.assertEqual(differential.validate(selected), differential.validate(samples))
+        for mode in ('mark', ''):
+            selected[0]['duplicate_mode'] = mode
+            with self.assertRaisesRegex(ValueError, '重复处理方式'):
+                differential.validate(selected)
+
     def test_supplemented_sample_persists_without_becoming_a_computational_input(self):
         path = self.root / '.local/experiment_catalog.json'
         suggestion = dict(title='Candidate', sample_ids=['X1'], note='check source')

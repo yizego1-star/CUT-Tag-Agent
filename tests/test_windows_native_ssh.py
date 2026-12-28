@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import tempfile
 import threading
@@ -59,11 +60,12 @@ class WindowsNativeSSHTest(unittest.TestCase):
         threading.Thread(target=listen, daemon=True).start()
         original = SupercomputerSSH.__init__
 
-        def force_native(instance, root):
+        self.transport_native = True
+        test = self
+        def choose_transport(instance, root):
             original(instance, root)
-            instance.native = True
-
-        patcher = patch.object(SupercomputerSSH, '__init__', force_native)
+            instance.native = test.transport_native
+        patcher = patch.object(SupercomputerSSH, '__init__', choose_transport)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self.close_connections)
@@ -100,7 +102,10 @@ class WindowsNativeSSHTest(unittest.TestCase):
                         data = bytearray()
                         while chunk := channel.recv(32768):
                             data.extend(chunk)
-                        if b'fixture-read' in command:
+                        if b'fixture-upload' in command:
+                            channel.sendall(hashlib.sha256(data).hexdigest().encode())
+                            channel.send_exit_status(0)
+                        elif b'fixture-read' in command:
                             channel.sendall(b'checked:' + data)
                             channel.send_stderr(b'fixture-stderr')
                             channel.send_exit_status(0)
@@ -154,7 +159,12 @@ class WindowsNativeSSHTest(unittest.TestCase):
         result = remote.execute('fixture-read', timeout=5, data=b'payload')
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b'checked:payload')
-        self.assertEqual(result.stderr, b'fixture-stderr')
+        self.assertIn(b'fixture-stderr', result.stderr)
+        from cuttag_web.matched import bundle
+        payload = bundle()
+        upload = remote.execute('fixture-upload', timeout=45, data=payload)
+        self.assertEqual(upload.returncode, 0)
+        self.assertEqual(upload.stdout.decode(), hashlib.sha256(payload).hexdigest())
         with ThreadPoolExecutor(max_workers=5) as pool:
             reads = list(pool.map(lambda _: remote.read_only('fixture-read', timeout=5, error='测试读取失败'),
                                   range(10)))
@@ -163,6 +173,21 @@ class WindowsNativeSSHTest(unittest.TestCase):
         self.assertEqual(other.returncode, 2)
         login.disconnect()
         self.assertFalse(remote.connected())
+
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('ssh'), 'requires system OpenSSH')
+    def test_openssh_loopback_and_large_payload(self):
+        # Only the test server key in this private temp folder is used. Never change ~/.ssh.
+        from cuttag_web.supercomputer_ssh import SupercomputerSSH
+        self.transport_native = False
+        hosts = self.root / 'test_known_hosts'
+        hosts.write_text(f'[127.0.0.1]:{self.settings["port"]} {self.key.get_name()} {self.key.get_base64()}\n')
+        original = SupercomputerSSH.login_command
+        def command(remote):
+            args = original(remote)
+            return [args[0], '-o', f'UserKnownHostsFile="{hosts}"', '-o', 'GlobalKnownHostsFile=/dev/null',
+                    '-o', 'IdentityAgent=none', '-o', 'PubkeyAuthentication=no', *args[1:]]
+        with patch.object(SupercomputerSSH, 'login_command', command):
+            self.test_password_code_remote_read_and_disconnect()
 
     def test_server_fingerprint_is_checked_before_credentials(self):
         from cuttag_web.supercomputer_login import SupercomputerLogin

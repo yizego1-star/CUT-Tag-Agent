@@ -44,7 +44,7 @@ from .supercomputer_login import SupercomputerLogin
 from .supercomputer_results import SupercomputerResults, synchronize
 from .supercomputer_ssh import SSH_HOST, SupercomputerSSH, config_text, legacy_ssh_settings, parse_ssh_config, read_ssh_settings
 from . import supercomputer_comparison as remote_comparison
-from . import differential, first_pass_registration, public_study, sample_library
+from . import differential, first_pass_registration, matched, public_study, sample_import, sample_library, track_comparison
 from . import supercomputer_fastq as remote_fastq
 from . import supercomputer_rerun as cluster
 from .track_review import compare_evidence, make_qc_evidence, review_adaptive_pair, review_baseline, review_evidence
@@ -290,6 +290,16 @@ class Workbench:
                 shared.inherit(context)
             context = shared
             sample = {**sample, **sheet}
+        if package and package.supercomputer.get('processing'):
+            previous_id = package.supercomputer.get('version_of')
+            current = SampleContext(self.root, ('result-review', package.id, sample_id))
+            with self.lock:
+                if previous_id:
+                    prior = SampleContext(self.root, ('result-review', previous_id, sample_id))
+                    if prior.path.exists():
+                        context = prior
+                current.inherit(context, new_result=True)
+            context = current
         return context, sample
 
     def sample_context(self, sample_id, package_id=None, changes=None, image_id=None):
@@ -494,6 +504,8 @@ class Workbench:
                 raise ValueError('输入文件或首算设置已变化，请重新核对。')
             return self.queue_remote_fastq(plan)
         return {key: plan[key] for key in ('registration_id', 'target', 'batch', 'control', 'data', 'stage')} | {
+            'options': {key: plan[key] for key in ('normalization', 'duplicate_mode', 'spikein_fragments', 'peak_mode',
+                                                'version_of', 'control_batch') if key in plan},
             'bam': plan.get('bam_history', '') and plan['bam_history'] + '/' + remote_fastq.bam_input_name(
                 sample_id, plan['bam_kind']), 'control_data': plan.get('control_data', '')}
 
@@ -506,11 +518,15 @@ class Workbench:
                        or not re.fullmatch(IMAGE_ID, payload['pairing_id'])):
             raise ValueError('请核对文件并确认这份 IgG 与目标样本配对。')
         control = payload['control_id'].strip()
-        profile = sample_library.catalog(self.root).get('samples', {}).get(control, {})
+        sheet = sample_library.catalog(self.root).get('samples', {})
+        profile = sheet.get(control, {})
         if profile and profile.get('role') != 'igg':
             raise ValueError('这个测序名在样本库登记为目标样本，请核对实际 IgG 编号。')
         try:
             package = ResultPackage(self.root, package_id)
+            _, configured = remote_fastq.configured_samples(self.root)
+            first_pass_registration.checked_control(
+                self.root, control, sample_id, sheet, configured, read_config(self.root))
             plan = remote_fastq.paired_bam_plan(package, sample_id, control, payload['directory'].strip())
         except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
             raise ValueError('无法核对目标的历史比对来源或 IgG 输入，请检查交付和超算文件。') from exc
@@ -538,6 +554,12 @@ class Workbench:
                 source = ResultPackage(self.root, plan['paired_source'])
                 if source.supercomputer.get('digest') != plan['paired_source_digest'] or cluster.package_profile(source) != plan['slurm']:
                     raise ValueError('目标交付或超算配置已变化，请重新核对。')
+            elif plan.get('version_of'):
+                source = ResultPackage(self.root, plan['version_of'])
+                if (source.supercomputer.get('digest') != plan['version_digest']
+                        or source.pair(plan['target'])['target'].get('batch') != plan['batch']
+                        or cluster.package_profile(source) != plan['slurm']):
+                    raise ValueError('原始交付或超算设置已变化，请重新核对。')
             else:
                 for package_id in package_ids(self.root):
                     folder = self.root / PACKAGE_HOME / package_id
@@ -553,7 +575,10 @@ class Workbench:
             message = '正在核对匹配 IgG 和目标比对来源。' if pairing else '正在检查已有交付和双端 FASTQ。'
             name = '补充配对 IgG' if pairing else '超算首轮计算 · 双端 FASTQ'
             if plan.get('registration_id'):
-                name = '配对首算 · 目标和 IgG' if plan['control'] else '单样本首算 · 已有 BAM'
+                task = '独立新版本' if plan.get('version_of') else '配对首算' if plan['control'] else '单样本首算'
+                name = task + ' · ' + ('已有 BAM' if plan['stage'] != 'fastq' else '双端 FASTQ')
+                if plan.get('peak_mode'):
+                    name += ' · ' + ('宽峰' if plan['peak_mode'] == 'broad' else '窄峰')
                 message = '正在检查超算已有交付和已确认的首算输入。'
             item = {'id': run_id, 'mode': 'supercomputer_fastq', 'name': name,
                     'sample_id': plan['target'], 'status': 'remote_pending', 'created_at': at,
@@ -638,7 +663,7 @@ class Workbench:
     def comparison_experiment(self, package, sample_id):
         context, sample = self.sample_context_source(sample_id, package)
         record = context.read()
-        source = {k: sample[k] for k in ('target', 'condition', 'antibody')
+        source = {k: sample[k] for k in ('target', 'condition', 'antibody', 'group', 'biological_replicate')
                   if (sample.get('alias') or sample.get('supplemental')) and k in sample}
         return {**source, **record['values'], 'replicate_confirmed': 'biological_replicates' in record['confirmed']}
 
@@ -662,6 +687,7 @@ class Workbench:
         configured = bool(differential.config(self.root))
         samples = differential.inventory(self.root,self.comparison_experiment) if configured else {}
         return {'configured': configured, 'samples': [differential.sample_view(s) for s in samples.values()],
+                'matched': matched.options(self.root, self.comparison_experiment) if configured else None,
                 'results': differential.results(self.root), 'public_study': public_study.study()}
 
     def history_comparison_options(self):
@@ -722,7 +748,8 @@ class Workbench:
             at = now()
             message = 'Agent 正在提交超算，核对两份输入并按统一口径比较。'
             if plan.get('stage') == differential.STAGE:
-                message = 'Agent 正在提交多样本计数与差异分析。'
+                message = ('正在提交配对 IgG 分析，将分别生成过滤和未过滤结果。' if plan.get('matched')
+                           else 'Agent 正在提交多样本计数与差异分析。')
             title = (
                 plan['target'] + ' · ' + plan['comparison_label']
                 if not source_packages
@@ -815,7 +842,18 @@ class Workbench:
 
     def result_package_case(self, package, sample_id):
         case = package.inspect(sample_id)
+        track_comparison.describe_view(package, case.get('view'))
         case['igg_pairing_available'] = remote_fastq.can_add_igg(package, sample_id)
+        case['processing'] = package.supercomputer.get('processing', {})
+        case['version_of'] = package.supercomputer.get('version_of', '')
+        # Remote indexes created before the broad cutoff was displayed may
+        # omit it from the cached view. The checked manifest remains authoritative.
+        for alias, row in case.get('run_parameters', {}).items():
+            if alias.endswith('.bed'):
+                rule = track_comparison.peak_rule(package, sample_id, alias)
+                if rule.get('broad_cutoff'):
+                    row['broad_cutoff'] = rule['broad_cutoff']
+        case['version_available'] = first_pass_registration.version_available(package, sample_id)
         context, _ = self.sample_context_source(sample_id, package)
         record = context.read()
         case['experiment_verification'] = {key: record[key] for key in ('confirmed', 'revision', 'updated_at')}
@@ -2055,12 +2093,14 @@ class Workbench:
             view = package.inspect(sample_id)['view']
             if not view:
                 raise ValueError('首包的信号轨道不可用')
+            track_comparison.describe_view(package, view)
             original = [row for row in view['tracks'] if row['format'] == 'bigwig' or row['url'].endswith('/with-igg.bed')]
             if len(original) != 3 or not original[-1]['url'].endswith('/with-igg.bed'):
                 raise ValueError('首包的两条轨道和带 IgG 峰尚未读全')
             paths = [package.asset(sample_id, row['url'].rsplit('/', 1)[1])[0] for row in original]
             original[-1] = {**original[-1], 'name': '重跑前候选峰', 'color': '#738095'}
             after = {'name': '超算重跑后候选峰', 'format': 'bed', 'color': '#c97526',
+                     'rule': {**original[-1].get('rule', {}), 'qvalue': run['remote_rerun']['after'].get('qvalue')},
                      'url': f'/api/runs/{run_id}/artifacts/rerun.bed'}
             rerun_bed = self.artifact(run_id, 'rerun.bed')[0]
             view = package.peak_comparison_view(sample_id, view, paths[-1], rerun_bed, 'rerun')
@@ -2099,6 +2139,15 @@ class Workbench:
         view["tracks"] = [
             {"name": name, "format": fmt, "color": color, "url": url} for name, fmt, color, url, _ in tracks
         ]
+        if run.get('paired_adaptive'):
+            for track, q in zip(view['tracks'][-2:], (0.01, qvalue)):
+                track['rule'] = dict(caller='MACS3', input='BAMPE', peak_mode='narrow', control=PAIR_CONTROL, qvalue=q)
+        else:
+            info = baseline['result'].get('qc', {}).get('peaks', {})
+            for track, mode in zip(view['tracks'][-2:], ('narrow', 'broad')):
+                measured = info.get(mode, {})
+                track['rule'] = dict(caller='MACS3', input='BAMPE', peak_mode=mode, control='',
+                                     qvalue=measured.get('qvalue'), broad_cutoff=measured.get('broad_cutoff'))
         return view, [path for _, _, _, _, path in tracks]
 
     def igv_session(self, run_id, origin=''):
@@ -2342,6 +2391,17 @@ def handler_for(workbench, static_root):
                 if path == '/api/library':
                     with workbench.lock:
                         return self.send(200, sample_library.library(workbench))
+                if path == '/api/library/tracks':
+                    return self.send(200, track_comparison.catalog_tracks(workbench))
+                if path == '/api/library/template.csv':
+                    header = '\ufeff' + ','.join(sample_import.COLUMNS.values()) + '\r\n'
+                    return self.send(200, header, 'text/csv; charset=utf-8', filename='CUTTag-samples.csv')
+                if path == '/api/library/hg38-refseq-select.bed.gz':
+                    return self.send_file(track_comparison.ANNOTATIONS, 'application/gzip')
+                if path == '/api/library/hg38-refseq-all.bed.gz':
+                    return self.send_file(track_comparison.ALL_ANNOTATIONS, 'application/octet-stream')
+                if path == '/api/library/hg38-refseq-all.bed.gz.tbi':
+                    return self.send_file(track_comparison.ALL_ANNOTATIONS.with_suffix('.gz.tbi'), 'application/octet-stream')
                 if path == '/api/library/confirmations':
                     with workbench.lock:
                         rows = sample_library.confirmations(workbench)
@@ -2474,9 +2534,12 @@ def handler_for(workbench, static_root):
                 assets = {
                     "/": ("index.html", "text/html"), "/index.html": ("index.html", "text/html"),
                     "/app.js": ("app.js", "text/javascript"), "/styles.css": ("styles.css", "text/css"),
+                    "/sample-import.js": ("sample-import.js", "text/javascript"),
+                    "/matched.js": ("matched.js", "text/javascript"),
                     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
                     "/igv-view.html": ("igv-view.html", "text/html"), "/igv-view.js": ("igv-view.js", "text/javascript"),
                     "/igv-view.css": ("igv-view.css", "text/css"),
+                    "/igv-compare.js": ("igv-compare.js", "text/javascript"),
                     "/vendor/igv-3.8.9.esm.min.js": ("vendor/igv-3.8.9.esm.min.js", "text/javascript"),
                     "/vendor/igv-3.8.9-LICENSE.txt": ("vendor/igv-3.8.9-LICENSE.txt", "text/plain"),
                 }
@@ -2509,7 +2572,8 @@ def handler_for(workbench, static_root):
                 return self.send(415, {"error": "需要 JSON 请求"})
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                limit = MAX_CONTEXT_REQUEST if context and context[3] is None else 65536
+                sheet = path in ('/api/library/import', '/api/library/import/preview')
+                limit = MAX_CONTEXT_REQUEST if context and context[3] is None else (2 * sample_import.MAX_FILE if sheet else 65536)
                 if not 0 < length <= limit:
                     return self.send(413, {"error": "请求大小不受支持"})
                 payload = json.loads(self.rfile.read(length))
@@ -2519,11 +2583,21 @@ def handler_for(workbench, static_root):
                     return self.send(200, workbench.sample_context(context[2], context[1], payload))
                 if path == "/api/runs":
                     return self.send(201, workbench.create_run(payload))
+                if path == '/api/library/tracks':
+                    return self.send(200, track_comparison.comparison(workbench, payload))
+                if sheet:
+                    if self.headers.get('Origin') != 'http://' + host:
+                        return self.send(403, {'error': '请从本机工作台导入样本'})
+                    return self.send(200, sample_import.import_samples(workbench, payload, apply=path.endswith('/import')))
                 if path == '/api/library/samples':
                     if self.headers.get('Origin') != 'http://' + host:
                         return self.send(403, {'error': '请从本机工作台登记样本'})
                     return self.send(201, sample_library.register_sample(workbench, payload))
                 if path == '/api/differential/check':
+                    if isinstance(payload, dict) and set(payload) == {'mode', 'samples'} and payload['mode'] == 'matched':
+                        with workbench.lock:
+                            preview = matched.preview(workbench.root, payload['samples'], workbench.comparison_experiment)
+                        return self.send(200, preview)
                     if not isinstance(payload, dict) or set(payload) != {'samples'}:
                         raise ValueError('请从登记样本中选择两组')
                     with workbench.lock:

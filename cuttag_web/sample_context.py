@@ -106,13 +106,22 @@ class SampleContext:
         if self.path.resolve() != self.path or self.path.is_symlink() or self.assets.resolve() != self.assets:
             raise ValueError('实验信息存放位置无效')
 
-    def inherit(self, previous):
+    def inherit(self, previous, *, new_result=False):
         if not self.path.exists() and previous.path.exists():
-            for image in previous.read()['images']:
+            record = previous.read()
+            for image in record['images']:
                 identifier = image['id']
                 path, _ = previous.image(identifier)
                 write_private(self.assets / identifier, path.read_bytes())
-            write_private(self.path, previous.path.read_bytes())
+            if new_result:
+                # Keep sample-level evidence, but never sign off a new IGV image,
+                # control pairing, or spike-in calculation on the user's behalf.
+                record['confirmed'] = [key for key in record['confirmed']
+                                       if key in ('target_antibody', 'biological_replicates')]
+                data = {key: record[key] for key in STATE_FIELDS}
+                write_private(self.path, (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode())
+            else:
+                write_private(self.path, previous.path.read_bytes())
 
     def read(self):
         raw = {}

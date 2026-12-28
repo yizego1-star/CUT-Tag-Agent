@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from tools.differential_design import digest, validate
-from . import public_study
+from . import matched, public_study
 from .supercomputer_comparison import delivery
 from .supercomputer_files import RemoteDirectory, RemoteFile, read_config, configured_path
 from .supercomputer_rerun import RUN_ID, SlurmRerun, profile
@@ -78,6 +78,9 @@ def inventory(root, read_experiment):
     for pid in package_ids(root):
         try:
             package = ResultPackage(root, pid)
+            # A separate settings trial is never a silent replacement for a registered BAM.
+            if package.supercomputer.get('version_of'):
+                continue
             item = delivery(package, read_experiment)
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -92,6 +95,9 @@ def inventory(root, read_experiment):
             if item['reference'] != 'hg38_noalt' or item['peak_settings'][1:3] != ('narrow', 0.05):
                 continue
             catalog[sid] = {**item['sample'], 'target': item['target'], **{k: raw.get(k, '') for k in FIELDS}}
+            mode = package.supercomputer.get('processing', {}).get('duplicate_mode')
+            if mode:
+                catalog[sid]['duplicate_mode'] = mode
         standard.add(sid)
         record = catalog[sid]
         for k in (*FIELDS, 'target'):
@@ -106,7 +112,10 @@ def inventory(root, read_experiment):
 
 
 def sample_view(record):
-    return {**{k: record.get(k, '') for k in ('sample_id', 'target', *FIELDS)}, 'revision': digest(record)}
+    view = {**{k: record.get(k, '') for k in ('sample_id', 'target', *FIELDS)}, 'revision': digest(record)}
+    if record.get('duplicate_mode'):
+        view['duplicate_mode'] = record['duplicate_mode']
+    return view
 
 
 def confirmed_samples(root, entries, read_experiment):
@@ -136,6 +145,10 @@ def plan(root, payload, read_experiment):
     rscript = configured_path(settings.get('rscript'))
     if not PurePosixPath(rscript).is_absolute() or PurePosixPath(rscript).name != 'Rscript':
         raise ValueError('请配置含 DESeq2 和 clusterProfiler 的超算 Rscript')
+    if payload.get('mode') == 'matched':
+        return matched.plan(root, payload, read_experiment, dict(
+            stage=STAGE, slurm=profile(root), folder='', rscript=rscript,
+            publish_delivery=read_config(root).get('publish_delivery') is True))
     synthetic = payload.get('mode') == 'synthetic'
     extra = {}
     if payload == {'mode': 'public'}:
@@ -207,7 +220,7 @@ def index_path(root, run_id):
 
 
 def result(root, run_id):
-    record = json.loads(index_path(root, run_id).read_text())
+    record = json.loads(index_path(root, run_id).read_text(encoding='utf-8'))
     remote = RemoteDirectory(root, profile(root)['directory'] + '/' + run_id + '/results')
     if record['source'] != remote.source_record():
         raise ValueError('结果与当前超算配置不符')
@@ -241,7 +254,11 @@ def file(root, run_id, name):
 
 class Job(SlurmRerun):
     def submit(self):
-        data = bundle(self.root)
+        if self.plan.get('matched'):
+            matched.check_plan(self.plan)
+            data = matched.bundle()
+        else:
+            data = bundle(self.root)
         if hashlib.sha256(data).hexdigest() != self.plan['worker_sha256']:
             raise ValueError('工具版本已更新，请重新确认设计')
         dataset = self.plan.get('public_study')
@@ -252,6 +269,10 @@ class Job(SlurmRerun):
         return self.submit_worker(data)
 
     def progress_message(self, job_id):
+        if self.plan.get('matched'):
+            raw = self.in_job('if [[ -f progress.json && ! -L progress.json ]]; then head -c 1024 progress.json; fi',
+                              job_id)
+            return json.loads(raw)['message'][:160] if raw else '正在准备配对 IgG 分析'
         phase = self.in_job(
             'if [[ -f receipt.json ]]; then echo 4; elif [[ -f results/diff_peaks.tsv ]]; then echo 3; '
             'elif [[ -f results/counts.tsv ]]; then echo 2; '
@@ -269,11 +290,20 @@ class Job(SlurmRerun):
         ][int(phase)]
 
     def collect(self, job_id, source_packages):
-        receipt = json.loads(self.in_job('test ! -L receipt.json; head -c 131072 receipt.json', job_id))
+        limit = 1048576 if self.plan.get('matched') else 131072
+        receipt = json.loads(self.in_job(f'test ! -L receipt.json; head -c {limit} receipt.json', job_id))
         summary, files = receipt['summary'], receipt['files']
+        if self.plan.get('matched'):
+            remote = RemoteDirectory(self.root, f'{self.directory}/results')
+            verified = matched.collect(self, receipt, job_id, remote)
+            return self.register(summary, verified, remote)
+        if summary.get('schema') not in (None, 1, 2, 3):
+            raise ValueError('差异任务回执版本不匹配。')
         samples = self.plan['samples']
         validate(samples)
-        required = REQUIRED | ({'significant_peaks.tsv'} if summary.get('schema') == 2 else set())
+        required = REQUIRED | ({'significant_peaks.tsv'} if summary.get('schema') in (2, 3) else set())
+        if summary.get('schema') == 3:
+            required.add('normalized_counts.tsv')
         if summary.get('public_study') != self.plan.get('public_study'):
             raise ValueError('数据来源与作业设计不一致')
         if self.plan.get('public_study'):
@@ -302,6 +332,9 @@ class Job(SlurmRerun):
         verified = remote.verify_files(files)
         counts = [summary['consensus_peaks']] * 4 + [len(samples)]
         tables = ['consensus_peaks.bed', 'counts.tsv', 'diff_peaks.tsv', 'peak_genes.tsv', 'design.tsv']
+        if 'normalized_counts.tsv' in required:
+            tables.append('normalized_counts.tsv')
+            counts.append(summary['consensus_peaks'])
         if 'significant_peaks.tsv' in required:
             tables.append('significant_peaks.tsv')
             counts.append(summary['sides']['A'] + summary['sides']['B'])
@@ -337,17 +370,23 @@ class Job(SlurmRerun):
                 raise ValueError('重复一致性与已核验计数不匹配')
             support['checker_sha256'] = hashlib.sha256(checker).hexdigest()
             summary['replicate_qc'] = support
+        return self.register(summary, verified, remote)
+
+    def register(self, summary, verified, remote):
+        samples = self.plan['samples']
         record = dict(
             summary=summary,
             source=remote.source_record(),
             files=verified,
-            samples=[dict(sample_view(s), side=s['side']) for s in samples],
+            samples=[dict(sample_view(s), side=s['side'],
+                          **({k: s[k] for k in ('package_id', 'control', 'control_batch')}
+                             if self.plan.get('matched') else {})) for s in samples],
         )
         path = index_path(self.root, self.plan['run_id'])
         path.parent.mkdir(exist_ok=True, parents=True)
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
             staging = Path(tmp) / path.name
-            staging.write_text(json.dumps(record, ensure_ascii=False))
+            staging.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
             staging.replace(path)
         return dict(package_id=None, summary=summary)
 
