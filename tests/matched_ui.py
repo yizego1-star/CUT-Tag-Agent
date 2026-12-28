@@ -7,13 +7,12 @@ import subprocess
 import sys
 import tempfile
 import threading
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cuttag_web import differential
-from cuttag_web.server import handler_for
+from cuttag_web.server import WorkbenchHTTPServer, handler_for
 from cuttag_web.supercomputer_files import RemoteDirectory
 from cuttag_web.supercomputer_ssh import SupercomputerSSH
 from test_matched import RUN, fixture, mock_collect, plan_for, receipt_for
@@ -90,7 +89,7 @@ def main(root):
         patch.object(RemoteDirectory, 'read_range', read),
         patch.object(SupercomputerSSH, 'control', return_value=True),
         patch.object(RemoteDirectory, 'execute', side_effect=AssertionError('No real SSH allowed')),
-        ThreadingHTTPServer(('127.0.0.1', 0), handler_for(app, ROOT / 'web/dist')) as server,
+        WorkbenchHTTPServer(('127.0.0.1', 0), handler_for(app, ROOT / 'web/dist')) as server,
     ):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

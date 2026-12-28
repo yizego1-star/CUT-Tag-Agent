@@ -95,6 +95,12 @@ async function samples(p, save) {
   await p.locator('#history-run-content').getByText(/移除宿主重复/).first().waitFor();
 }
 
+async function readyForExport(frame, stage) {
+  const start = Date.now();
+  await frame.locator('#track-exports').waitFor({timeout:30000});
+  console.log(stage, "ready in", Date.now()-start, "ms");
+}
+
 async function signals(p, save) {
   await p.goto(origin + '/#tracks/synthetic-Healthy/Healthy');
   const f = p.frameLocator('#track-comparison');
@@ -125,7 +131,7 @@ async function signals(p, save) {
   await f.locator('#track-ranges').fill(['chr3:25138000-25162000','chr3:25439000-25463000','chr3:25693000-25717000'].join('\n'));
   await f.locator('#track-highlight summary').click();
   await f.locator('#track-draw').click();
-  await f.locator('#track-exports').waitFor();
+  await readyForExport(f, 'Seven signals and RefSeq All');
   await save('multi');
   for (const ext of ['svg','png']) {
     const received = p.waitForEvent('download');
@@ -163,7 +169,7 @@ async function signals(p, save) {
   await f.locator('#track-highlight summary').click();
   await f.locator('#track-peaks').selectOption('auto');
   await f.locator('#track-draw').click();
-  await f.locator('#track-exports').waitFor();
+  await readyForExport(f, 'Rebuild with peaks after zooming');
   await f.locator('#peak-rules summary').click();
   assert.match(await f.locator('#peak-rule-list').innerText(), /窄峰 · q ≤ 0.01/);
   await save('multi-gene');
@@ -223,7 +229,15 @@ async function signals(p, save) {
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',args:['--disable-background-networking']});
   const p = await browser.newPage({viewport:{width:1440,height:1050}, deviceScaleFactor:1,acceptDownloads:true});
   const errors = [];
-  p.setDefaultTimeout(11000);
+  p.setDefaultTimeout(15000);
+  const pending = new Set(), warnings = [];
+  p.on('request',r=>pending.add(r));
+  p.on('requestfinished',r=>pending.delete(r));
+  p.on('requestfailed',r=>{
+    pending.delete(r);
+    warnings.push([new URL(r.url()).pathname,r.failure()?.errorText]);
+  });
+  p.on('console',m=>{if (m.type()==='error') warnings.push(m.text().slice(0,140));});
   p.on('pageerror',e=>errors.push(e.stack));
   p.on('response',r=>{ if(r.status()>=400) errors.push(r.status()+' '+r.url()); });
   await p.route('**/*',r=>{
@@ -237,7 +251,17 @@ async function signals(p, save) {
     await signals(p,save);
     assert.deepEqual(errors,[]);
   } catch (e) {
-    console.error(e,errors);
+    console.error(e,errors,warnings.slice(-10));
+    console.error("Pending requests",[...pending].map(req=>[req.method(),new URL(req.url()).pathname]));
+    const track = p.frameLocator('#track-comparison');
+    console.error("IGV state",await track.locator('body').evaluate(body=>{
+      const get = selector=>body.querySelector(selector);
+      return {message:get('#track-error')?.textContent,status:get('#igv-status')?.textContent,loading:!get('#igv-status')?.hidden,
+        busy:get('#track-options')?.disabled,locus:get('#track-locus')?.value,
+        invalid:Array.from(body.querySelectorAll('input:invalid'),x=>x.id),
+        browser:get('#igv-browser')?.shadowRoot?.querySelectorAll('.igv-track-div')?.length,
+        alert:get('#igv-browser')?.shadowRoot?.querySelector('.igv-alert-dialog')?.textContent?.slice(0,200)};
+    },null,{timeout:600}).catch(()=>'no IGV frame'));
     for(const id of ['import-status','igg-pairing-status']) console.error(id,await p.locator('#'+id).textContent({timeout:200}).catch(()=>''));
     await save('failed');
     process.exitCode = 1;

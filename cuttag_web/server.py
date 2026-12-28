@@ -2277,6 +2277,12 @@ class Workbench:
         return self.get_run(run_id)
 
 
+class WorkbenchHTTPServer(ThreadingHTTPServer):
+    # IGV can request many signals, BEDs and the reference index in one burst.
+    # This backlog is for loopback TCP requests only. SSH reads remain bounded by READ_SLOTS.
+    request_queue_size = 128
+
+
 def handler_for(workbench, static_root):
     class Handler(BaseHTTPRequestHandler):
         def send_file(self, path, mime, filename=None, *, inline=False):
@@ -2751,13 +2757,13 @@ def main():
                 return
             parser.exit(1, '当前目录已有工作台在运行。' + location + '\n')
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
+            server = WorkbenchHTTPServer(("127.0.0.1", args.port), None)
         except OSError as exc:
             if exc.errno != errno.EADDRINUSE:
                 raise
             if not args.desktop:
                 parser.exit(1, f"端口 {args.port} 已占用。请用 --port 指定空闲端口。\n")
-            server = ThreadingHTTPServer(("127.0.0.1", 0), None)
+            server = WorkbenchHTTPServer(("127.0.0.1", 0), None)
         lock.seek(0)
         lock.truncate()
         lock.write(str(server.server_port))

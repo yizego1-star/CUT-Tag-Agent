@@ -93,10 +93,13 @@ jobs:
           $env:PAIRED_UI_FILES = Join-Path $env:GITHUB_WORKSPACE 'generated/paired'
           $env:CHROME_PATH = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
           if (!(Test-Path $env:CHROME_PATH)) { throw 'Chrome not found' }
-          & "$dir/runtime/python.exe" -B -X utf8 tests/matched_ui.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$dir/runtime/python.exe" -B -X utf8 tests/feedback_ui.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($round in 1..3) {
+            Write-Host "Independent browser run $round"
+            & "$dir/runtime/python.exe" -B -X utf8 tests/matched_ui.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & "$dir/runtime/python.exe" -B -X utf8 tests/feedback_ui.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Verify portable file checksums
         shell: pwsh
         run: |

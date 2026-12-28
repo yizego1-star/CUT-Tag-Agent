@@ -11,13 +11,12 @@ import shutil
 import subprocess
 import sys
 import threading
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cuttag_web import server as packaged_server
-from cuttag_web.server import handler_for
+from cuttag_web.server import WorkbenchHTTPServer, handler_for
 from cuttag_web.supercomputer_results import CONFIG
 from test_first_pass_registration import FirstPassRegistrationTest
 
@@ -71,7 +70,7 @@ def main():
             shutil.copytree(Path(generated), app.root / 'data/result_packages', dirs_exist_ok=True)
         else:
             build_signals(app.root)
-        with ThreadingHTTPServer(('127.0.0.1', 0), handler_for(app, BASE / 'web/dist')) as server:
+        with WorkbenchHTTPServer(('127.0.0.1', 0), handler_for(app, BASE / 'web/dist')) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
