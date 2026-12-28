@@ -15,7 +15,7 @@ jobs:
           python-version: '3.12'
       - name: Create seven synthetic browser tracks
         run: |
-          python -m pip install --disable-pip-version-check pyBigWig==0.3.30
+          python -m pip install --disable-pip-version-check numpy==2.3.5 pyBigWig==0.3.30
           PYTHONPATH=.:tests python -B -c 'from pathlib import Path; from feedback_ui import build_signals; build_signals(Path("generated"))'
       - uses: actions/upload-artifact@v4
         with:
