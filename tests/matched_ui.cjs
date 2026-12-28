@@ -2,7 +2,7 @@ const {chromium} = require("playwright");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const {MATCHED_PORT, WEB_QA_DIR, PAIRED_FIXTURE_JOB, CHROME_PATH} = process.env;
+const {MATCHED_PORT, WEB_QA_DIR, CHROME_PATH} = process.env;
 assert(/^[0-9]+$/.test(MATCHED_PORT));
 const origin = "http://127.0.0.1:" + MATCHED_PORT;
 const run = "run-abcdef000123";
@@ -75,7 +75,8 @@ const run = "run-abcdef000123";
     await noOverflow();
     await save("paired-result-mobile");
     await p.setViewportSize({width:1440,height:1000});
-    if(PAIRED_FIXTURE_JOB) {
+    assert.equal(await p.locator('table[aria-label="独立重复一致性"]').count(),2);
+    {
       const download = p.waitForEvent("download");
       await p.getByText("归一化计数",{exact:true}).first().click();
       const text = fs.readFileSync(await (await download).path(),"utf8");
@@ -95,6 +96,22 @@ const run = "run-abcdef000123";
       assert.match(legend,/未过滤 hg38 黑名单/);
       assert.match(legend,/control0/);
       await save("paired-igv");
+      await frame.locator("#track-picker > summary").click();
+      await frame.getByLabel("lib0 · 已过滤 Spike-in 的交付版本",{exact:true}).selectOption(
+        {label:"配对 IgG · 窄峰 · Slurm 1234 · Spike-in"});
+      for(const item of ["lib0 · 已过滤 Spike-in","control0 · 已过滤 Spike-in"]) {
+        await frame.getByRole("checkbox",{name:item,exact:true}).check();
+      }
+      await frame.locator("#track-draw").click();
+      await frame.locator("#track-exports").waitFor();
+      const revised = await frame.locator("#peak-rule-list").innerText();
+      assert.match(revised,/窄峰/);
+      assert.match(revised,/宽峰/);
+      const svg = p.waitForEvent("download");
+      await frame.locator("#track-svg").click();
+      const comparison = fs.readFileSync(await (await svg).path(),"utf8");
+      assert.ok(comparison.includes("control0") && comparison.includes("Spike-in"));
+      console.log("Passed normalized download, CPM/Spike-in, IgG, branch and peak-mode comparison in IGV.");
     }
     assert.deepEqual(errors,[]);
   } catch(e){

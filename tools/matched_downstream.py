@@ -5,7 +5,7 @@ import math
 import os
 import shutil
 from collections import Counter
-from itertools import groupby, zip_longest
+from itertools import combinations, groupby, zip_longest
 
 if __package__:
     from .matched_design import index
@@ -49,6 +49,42 @@ def matrix_check(folder, ids, n):
         raise ValueError('归一化计数行数与统一峰数不符。')
 
 
+def replicate_support(run, folder, scratch, samples, inputs, n):
+    """Quantify agreement on the actual matched, filtered peak set used in the fit."""
+    from scipy.stats import spearmanr
+
+    counts = folder / 'counts.tsv'
+    union = folder / 'consensus_peaks.bed'
+    columns = {s['sample_id']: [] for s in samples}
+    peaks = set()
+    for row in rows(counts):
+        peaks.add(row['peak_id'])
+        for sid, column in columns.items():
+            column.append(int(row[sid]))
+    covered = {}
+    for i, (sid, bed) in enumerate(zip(columns, inputs)):
+        support = scratch / f'support-{index(i)}.bed'
+        run(['bedtools', 'intersect', '-a', union, '-b', bed, '-u'], support)
+        with support.open() as hit_rows:
+            covered[sid] = {line.split()[3] for line in hit_rows}
+    if len(peaks) != n or set.union(*covered.values()) != peaks:
+        raise ValueError('单样本过滤后配对峰未能覆盖计数矩阵的统一峰集。')
+    pairs = []
+    for a, b in combinations(samples, 2):
+        x, y = a['sample_id'], b['sample_id']
+        correlation = float(spearmanr(columns[x], columns[y])[0])
+        pairs.append(
+            dict(
+                samples=[x, y],
+                groups=[a['group'], b['group']],
+                spearman=correlation if math.isfinite(correlation) else None,
+                both=len(covered[x] & covered[y]),
+                either=len(covered[x] | covered[y]),
+            )
+        )
+    return dict(pairs=pairs, regions=n, counts_sha256=sha256(counts))
+
+
 def statistics(run, out, tmp, mode, samples, bams, libraries, rscript, env):
     work = tmp / mode
     results = work / 'results'
@@ -59,12 +95,14 @@ def statistics(run, out, tmp, mode, samples, bams, libraries, rscript, env):
     inputs = [out / f'filtered.{index(i)}.{mode}.bed' for i in range(len(samples))]
     design = [dict(s, effective_fragments=r['target']['retained']) for s, r in zip(samples, libraries)]
     n, totals, counted, assigned, version = count_matrix(work, scratch, results, design, bams, inputs, run)
+    qc = replicate_support(run, results, scratch, samples, inputs, n)
     run([rscript, '--vanilla', tmp / 'differential.R', 'peaks'], cwd=work, env=env)
     matrix_check(results, [s['sample_id'] for s in samples], n)
     for key in ('counts.tsv', 'normalized_counts.tsv', 'size_factors.tsv', 'consensus_peaks.bed'):
         (results / key).replace(out / f'{mode}.{key}')
     return dict(
         consensus_peaks=n,
+        replicate_qc=qc,
         effective_fragments=totals,
         counted_fragments=counted,
         assignment=assigned,
@@ -141,6 +179,12 @@ def reciprocal(run, out, tmp, mode, samples, fasta):
                 min(6, int(os.environ['SLURM_CPUS_PER_TASK'])),
             ]
         )
+        # Confirm what HOMER recorded, including the precise opposite-group FASTA.
+        params = folder / 'motifFindingParameters.txt'
+        if not params.is_file() or not params.read_text(encoding='utf-8').startswith(
+            f'cmd = {fastas[key]} fasta {folder} -fasta {fastas[back]} '
+        ):
+            raise ValueError('HOMER 未确认本次前景和另一组的背景文件，请检查版本及运行日志。')
         raw = out / f'{mode}.homer_{key}.tsv'
         if not (folder / 'knownResults.txt').is_file():
             raise ValueError('HOMER 未生成已知 Motif 表，请核对 Perl 兼容性及已知 Motif 库。')

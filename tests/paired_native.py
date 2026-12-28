@@ -5,6 +5,7 @@ The generated synthetic reference uses the real hg38 primary chromosome lengths.
 """
 
 import csv
+from collections import Counter, defaultdict
 import gzip
 import hashlib
 import json
@@ -211,6 +212,47 @@ def build(root, target):
     return job
 
 
+def verify_counts(out, mode, samples, summary):
+    """Independently merge the BEDs and count unique synthetic pairs across both mates."""
+    import pysam
+
+    intervals = []
+    for bed in summary['input_peaks']:
+        for line in (out / bed).read_text().splitlines():
+            chrom, start, end, _ = line.split()
+            intervals.append((chrom, int(start), int(end)))
+    merged = []
+    for chrom, start, end in sorted(intervals):
+        if merged and merged[-1][0] == chrom and merged[-1][2] >= start:
+            merged[-1][2] = max(end, merged[-1][2])
+        else:
+            merged.append([chrom, start, end])
+    regions = [row.split() for row in (out / f'{mode}.consensus_peaks.bed').read_text().splitlines()]
+    assert merged == [[chrom, int(a), int(b)] for chrom, a, b, _ in regions]
+
+    def read(name):
+        with (out / f'{mode}.{name}.tsv').open() as stream:
+            return list(csv.DictReader(stream, delimiter='\t'))
+
+    raw, normal = read('counts'), read('normalized_counts')
+    factors = {r['sample_id']: float(r['size_factor']) for r in read('size_factors')}
+    assert len(raw) == len(normal) == len(regions) == summary['consensus_peaks']
+    for i, sample in enumerate(samples):
+        sid = sample['sample_id']
+        seen = defaultdict(set)
+        with pysam.AlignmentFile(str(out / f'filtered.{index(i)}.target.bam'), 'rb') as bam:
+            for chrom, a, b, pid in regions:
+                for mate in bam.fetch(chrom, int(a), int(b)):
+                    seen[mate.query_name].add(pid)
+        counts = Counter(next(iter(hits)) for hits in seen.values() if len(hits) == 1)
+        assert sum(counts.values()) == summary['counted_fragments'][i]
+        for (_, _, _, pid), row, scaled in zip(regions, raw, normal):
+            assert row['peak_id'] == scaled['peak_id'] == pid
+            assert int(row[sid]) == counts[pid], (mode, sid, pid, row[sid], counts[pid])
+            assert math.isclose(float(scaled[sid]), counts[pid] / factors[sid], rel_tol=1e-8)
+    print(mode, 'verified every raw and normalized cell', len(regions) * len(samples))
+
+
 def verify(job):
     import pyBigWig
     from tools.slurm_publish_delivery import publish
@@ -220,8 +262,11 @@ def verify(job):
     summary = receipt['summary']
     out = job / 'results'
     assert set(receipt['files']) == expected_files(plan['samples'])
+    expected_rows = matched.checked_tables(plan, receipt, '1234')
     for path, meta in receipt['files'].items():
-        assert sha256(out / path) == meta['sha256']
+        assert (out / path).stat().st_size == meta['bytes'] and sha256(out / path) == meta['sha256']
+        if path in expected_rows:
+            assert (out / path).read_bytes().count(b'\n') == expected_rows[path], path
     for i, s in enumerate(plan['samples']):
         lib = index(i)
         for role, excluded in [('target', 165), ('igg', 2)]:
@@ -247,6 +292,8 @@ def verify(job):
                 rows = (out / f'{branch}.{lib}.{mode}.bed').read_text().splitlines()
                 assert any(int(line.split()[1]) < 792500 for line in rows) == (branch == 'unfiltered')
     for mode, details in summary['modes'].items():
+        verify_counts(out, mode, plan['samples'], details)
+        assert len(details['replicate_qc']['pairs']) == 6
         assert min(details['sides'][k] for k in ('A', 'B')) >= 20
         assert details['input_peaks'] == [f'filtered.{index(i)}.{mode}.bed' for i in range(4)]
         ann = summary['annotations'][f'{mode}.consensus_peaks.bed']

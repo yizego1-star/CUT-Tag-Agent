@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from itertools import combinations
 from unittest.mock import patch
 
 from cuttag_web import differential, matched, track_comparison
@@ -164,6 +165,20 @@ def receipt_for(plan):
             )
         summary['modes'][mode] = dict(
             consensus_peaks=3,
+            replicate_qc=dict(
+                regions=3,
+                counts_sha256=digest(mode + '.counts.tsv'),
+                pairs=[
+                    dict(
+                        samples=[a['sample_id'], b['sample_id']],
+                        groups=[a['group'], b['group']],
+                        both=2,
+                        either=3,
+                        spearman=0.8,
+                    )
+                    for a, b in combinations(samples, 2)
+                ],
+            ),
             sides=dict(A=1, B=1, untested=0, background=1),
             counted_fragments=[10] * 4,
             effective_fragments=[x['target']['retained'] for x in summary['libraries']],
@@ -217,6 +232,32 @@ class MatchedTests(unittest.TestCase):
             self.assertEqual(m['matched']['peak_modes'], ['broad'])
             self.assertFalse(any('.narrow.' in file for file in expected_files(m['samples'])))
         self.assertEqual(self.app.runs, {})
+
+    def test_catalog_requires_matching_batch_and_never_relabels_an_already_filtered_delivery(self):
+        package = next((self.root / 'data/result_packages').glob('lib0-*'))
+        sheet = package / 'samples.tsv'
+        sheet.write_text(sheet.read_text().replace('H3K27ac', ''), encoding='utf-8')
+        path = self.root / '.local/experiment_catalog.json'
+
+        def listed(batch):
+            catalog = dict(
+                id='synthetic', samples=dict(lib0=dict(target='H3K4me1', batch=batch, protocol='test'))
+            )
+            path.write_text(json.dumps(catalog), encoding='utf-8')
+            return self.app.differential_options()['matched']
+
+        self.assertEqual(len(listed('other')['samples']), 3)
+        (sample,) = [s for s in listed('batch1')['samples'] if s['sample_id'] == 'lib0']
+        self.assertEqual(sample['target'], 'H3K4me1')
+        manifest = package / 'run_manifest.tsv'
+        manifest.write_text(
+            'sample_id\tkind\tpath\treference\tscope\tblacklist_applied\n'
+            'lib0\tbam\tdata.bam\thg38_noalt\tsample\ttrue\n',
+            encoding='utf-8',
+        )
+        restricted = listed('batch1')
+        self.assertEqual(len(restricted['samples']), 3)
+        self.assertIn('黑名单', restricted['errors'][0])
 
     def test_obsolete_package_changed_design_or_stale_confirmation_cannot_submit(self):
         rows = form_data(self.app)
@@ -346,6 +387,8 @@ class MatchedTests(unittest.TestCase):
             (('modes', 'broad', 'motifs', 'comparisons', 'L01'), 'background', 'A'),
             (('modes', 'narrow'), 'consensus_peaks', 101),
             (('modes', 'narrow', 'sides'), 'B', 0),
+            (('modes', 'narrow', 'replicate_qc'), 'counts_sha256', '0' * 64),
+            (('modes', 'broad', 'replicate_qc', 'pairs', 0), 'both', 5),
             (('annotations', 'filtered.L01.broad.bed'), 'mapped', 3),
             (('sizes',), 'chr1', 200),
             (('calls', 2), 'mode', 'not-requested'),

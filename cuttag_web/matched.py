@@ -7,6 +7,7 @@ import re
 import zipfile
 from functools import lru_cache
 from pathlib import Path
+from itertools import combinations
 
 from tools.differential_design import digest
 from tools.matched_design import (
@@ -40,8 +41,13 @@ def record_for(package, read_experiment):
     pair = package.pair(sid)
     if target['reference'] != 'hg38_noalt':
         return
-    context = read_experiment(package, sid)
+    from .sample_library import catalog
+
     raw = pair['target']
+    sheet = catalog(package.root).get('samples', {}).get(sid, {})
+    if sheet.get('batch') != value(raw, 'batch') or sheet.get('role', 'target') != 'target':
+        sheet = {}
+    context = {**sheet, **read_experiment(package, sid)}
     name = mark(value(context, 'target') or value(raw, 'target') or value(raw, 'biological_target'))
     if not name:
         return
@@ -50,6 +56,11 @@ def record_for(package, read_experiment):
     if source.get('storage') != 'remote':
         raise ValueError('需要同步保留在超算上的交付版本。')
     processing = source.get('processing', {})
+    if processing.get('blacklist_applied') or any(
+        value(item, 'blacklist_applied').casefold() in ('true', 'yes', '1')
+        for item in package.manifest.values()
+    ):
+        raise ValueError('该交付已有黑名单过滤记录，不能用作未过滤对照。请选择原始配对交付。')
     info = {k: value(context, k) or value(raw, k) for k in DESIGN_FIELDS}
     info.update(
         sample_id=sid,
@@ -318,6 +329,23 @@ def checked_tables(plan, receipt, job_id):
             or any(not 0 <= c <= x for c, x in zip(result['counted_fragments'], retained))
         ):
             raise ValueError('统一峰集、正式计数或差异方向与主分析不符。')
+        qc = result.get('replicate_qc', {})
+        if (
+            qc.get('regions') != n
+            or qc.get('counts_sha256') != files[f'{mode}.counts.tsv']['sha256']
+            or (len(qc.get('pairs', ())) != len(samples) * (len(samples) - 1) // 2)
+        ):
+            raise ValueError('重复一致性统计与配对计数矩阵不符。')
+        for pair, (a, b) in zip(qc['pairs'], combinations(samples, 2)):
+            rho = pair['spearman']
+            if (
+                pair['samples'] != [a['sample_id'], b['sample_id']]
+                or pair['groups'] != [a['group'], b['group']]
+                or not 0 <= pair['both'] <= pair['either'] <= n
+                or rho is not None
+                and not -1.0000001 <= rho <= 1.0000001
+            ):
+                raise ValueError('重复一致性统计的样本顺序或共同支持峰数不符。')
         rows[f'{mode}.consensus_peaks.bed'] = n
         for name in ('counts', 'normalized_counts', 'diff_peaks', 'union_annotation'):
             rows[f'{mode}.{name}.tsv'] = n + 1
