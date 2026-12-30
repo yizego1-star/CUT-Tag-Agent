@@ -20,7 +20,7 @@ from cuttag_web.supercomputer_files import (
     READ_BLOCK, REMOTE_INDEX, RemoteDirectory, RemoteFile, RemoteFileUnavailable, SSHUnavailable, relative_path,
 )
 from cuttag_web.supercomputer_fastq import find_existing_delivery
-from cuttag_web.supercomputer_results import CONFIG, DOWNSTREAM_PATHS, SupercomputerResults, receive_results
+from cuttag_web.supercomputer_results import CONFIG, DOWNSTREAM_PATHS, SupercomputerResults, receive_results, synchronize
 from cuttag_web.supercomputer_ssh import parse_ssh_config, save_ssh_settings
 from test_result_packages import write_wig_header
 
@@ -103,6 +103,51 @@ class SupercomputerResultsTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.source = DisplaySource(self.root)
+
+    def test_background_sync_survives_repeat_requests_and_keeps_progress(self):
+        cfg = self.root / CONFIG
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({'directory': self.source.directory}))
+        workbench = Workbench(self.root)
+        receipt = {'package_id': 'test-target-example', 'sample_id': 'test-target'}
+        comparison_started, release = threading.Event(), threading.Event()
+
+        def delayed_comparison(root, result):
+            comparison_started.set()
+            self.assertTrue(release.wait(3))
+
+        with patch.object(SupercomputerResults, 'connected', return_value=True), \
+             patch.object(SupercomputerResults, 'completed_packages', return_value=[('test', self.source)]), \
+             patch('cuttag_web.supercomputer_results.receive_results', return_value=receipt) as receive, \
+             patch('cuttag_web.supercomputer_comparison.sync_published', side_effect=delayed_comparison), \
+             patch('cuttag_web.differential.sync'):
+            task = workbench.synchronize_supercomputer(background=True)
+            self.assertTrue(comparison_started.wait(3))
+            try:
+                latest = workbench.synchronize_supercomputer(background=True)
+                self.assertEqual((latest['id'], latest['phase'], latest['originals']), (task['id'], 'comparisons', 1))
+                receive.assert_called_once_with(self.root, self.source, complete=True)
+            finally:
+                release.set()
+            deadline = time.monotonic() + 3
+            while workbench.supercomputer_sync.locked() and time.monotonic() < deadline:
+                time.sleep(.01)
+            finished = workbench.supercomputer_sync_snapshot()
+            self.assertEqual(finished['phase'], 'finished')
+            self.assertEqual(finished['result'], {'originals': 1, 'packages': [receipt], 'errors': []})
+
+    def test_sync_keeps_locally_registered_delivery_if_listing_is_partial(self):
+        class PartialListing:
+            def completed_packages(inner_self):
+                yield 'first', self.source
+                raise RemoteFileUnavailable('无法读取并列交接目录')
+
+        receipt = {'package_id': 'test-target-example'}
+        with patch('cuttag_web.supercomputer_results.receive_results', return_value=receipt), \
+             patch('cuttag_web.supercomputer_comparison.sync_published'), patch('cuttag_web.differential.sync'):
+            result = synchronize(self.root, PartialListing())
+        self.assertEqual(result['packages'], [receipt])
+        self.assertEqual(result['errors'], [{'folder': '交付目录', 'message': '无法读取并列交接目录'}])
 
     def test_notes_follow_the_registered_sample_and_stay_out_of_analysis(self):
         path = self.root / CONFIG
@@ -371,6 +416,29 @@ class SupercomputerResultsTest(unittest.TestCase):
         self.assertEqual(downstream['peak_annotation']['status'], 'ready')
         self.assertEqual(downstream['peak_annotation']['count'], 2)
         self.assertTrue(receive_results(self.root, self.source)['reused'])
+
+    def test_large_remote_annotation_returns_a_labelled_preview_without_full_scan(self):
+        annotation = (b'peak_id\tregion\tnearest_gene\tdistance_to_tss\n' +
+                      b''.join(f'p{i}\tpromoter\tGENE{i}\t5\n'.encode() for i in range(25)))
+        self.source.files['peak_annotation.tsv'] = annotation
+        self.source.files['run_manifest.tsv'] += (
+            f'peak_annotation\ttest-target\t\thg38_noalt\tpeak_annotation.tsv\t{len(annotation)}\n'.encode())
+        self.source.update_checksums()
+        result = receive_results(self.root, self.source)
+        package = ResultPackage(self.root, result['package_id'], remote=self.source)
+        self.source.requests.clear()
+        with patch('cuttag_web.downstream_results.REMOTE_ANNOTATION_PREVIEW_BYTES', 100):
+            entries = {item['kind']: item for item in DownstreamResults(package, 'test-target').inspect()}
+        item = entries['peak_annotation']
+        self.assertEqual(item['status'], 'preview')
+        self.assertEqual(item['count'], 8)
+        self.assertEqual(len(item['preview']), 8)
+        self.assertTrue(item['url'].endswith('/downstream/peak_annotation'))
+        reads = [r for r in self.source.requests if r[0] == 'peak_annotation.tsv']
+        self.assertEqual(len(reads), 1)
+        self.assertLessEqual(reads[0][2], 64 * 1024)
+        file, _ = DownstreamResults(package, 'test-target').artifact('peak_annotation')
+        self.assertEqual(file.read_range(0, len(annotation)), annotation)
 
     def test_refresh_discovers_root_and_direct_completed_packages(self):
         config = self.root / CONFIG

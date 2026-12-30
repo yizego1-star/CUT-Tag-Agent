@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from decimal import Decimal, InvalidOperation
 
 from .result_packages import chrom_sizes, value
-from .supercomputer_files import RemoteFile, RemoteFileUnavailable
+from .supercomputer_files import READ_BLOCK, RemoteFile, RemoteFileUnavailable
 
 
 DELIVERABLES = {
@@ -39,6 +39,7 @@ TABLE_COLUMNS = {
 }
 COLUMN_ALIASES = {'log2FoldChange': 'log2FC', 'padj': 'fdr', 'FDR': 'fdr'}
 PREVIEW_LIMIT = 8
+REMOTE_ANNOTATION_PREVIEW_BYTES = 8 * READ_BLOCK
 MOTIF_COLUMNS = ('peak_set', 'motif', 'fdr', 'p_value', 'log_p_value', 'matched_target_windows')
 HOMER_COLUMNS = ('consensus', 'target_windows', 'target_percent', 'background_windows', 'background_percent')
 
@@ -52,8 +53,9 @@ def numeric(text, low, high, *, allow_missing=False):
 
 
 class DownstreamResults:
-    def __init__(self, package, sample_id):
+    def __init__(self, package, sample_id, *, homer_originals=None):
         self.package, self.sample_id = package, sample_id
+        self.homer_originals = homer_originals
         self.reference = package.pair(sample_id)['target']['reference']
         self.prefix = f'/api/result-packages/{package.id}/{sample_id}'
         self.samples = {sid for (sid,), row in package.samples.items() if row['reference'] == self.reference}
@@ -98,12 +100,15 @@ class DownstreamResults:
             group['rows'] += 1
             if value(row, 'fdr'):
                 group['zero_fdr' if Decimal(row['fdr']).is_zero() else 'nonzero_fdr'] += 1
-        declared = all(self.package.manifest.get(('', kind, self.reference)) for kind in originals.values())
-        if declared:
+        paths = self.homer_originals
+        if paths is None:
+            paths = {set_id: self.package.delivery_asset(self.sample_id, 'package', kind)
+                     for set_id, kind in originals.items()} if all(
+                self.package.manifest.get(('', kind, self.reference)) for kind in originals.values()) else {}
+        if paths:
             expected = defaultdict(deque)
             keys = ('motif', 'p_value', 'log_p_value', 'fdr')
-            for set_id, kind in originals.items():
-                path = self.package.delivery_asset(self.sample_id, 'package', kind)
+            for set_id, path in paths.items():
                 with path.open(encoding='utf-8-sig', newline='') as stream:
                     reader = csv.reader(stream, delimiter='\t', strict=True)
                     fields = next(reader, [])
@@ -123,9 +128,9 @@ class DownstreamResults:
                 raise ValueError('Motif 汇总表缺少 HOMER 原始条目')
             columns = [*columns, *HOMER_COLUMNS]
         return {'groups': groups, 'columns': columns, 'rows': [[row.get(key, '') for key in columns] for row in rows],
-                'from_homer': declared}
+                'from_homer': bool(paths)}
 
-    def table(self, kind, path, peaks):
+    def table(self, kind, path, peaks, *, limit=None):
         if kind in ('counts', 'diff_peaks', 'descriptive_peaks') and peaks is None:
             raise ValueError('请先交付可核对的统一峰集 BED')
         preview, seen, count = [], set(), 0
@@ -134,7 +139,8 @@ class DownstreamResults:
         summary = self.package.remote_index.get('exploration') if kind == 'descriptive_peaks' else None
         directions = {'A': 0, 'B': 0, 'equal': 0}
         totals = [0, 0]
-        with path.open(encoding='utf-8-sig', newline='') as stream:
+        options = {'block_size': 64 * 1024} if limit is not None and isinstance(path, RemoteFile) else {}
+        with path.open(encoding='utf-8-sig', newline='', **options) as stream:
             reader = csv.reader(stream, delimiter='\t', strict=True)
             fields = next(reader, [])
             if kind != 'counts':
@@ -231,6 +237,8 @@ class DownstreamResults:
                 count += 1
                 if len(preview) < PREVIEW_LIMIT:
                     preview.append([row[key] for key in shown])
+                if limit is not None and count >= limit:
+                    break
         if kind in ('counts', 'descriptive_peaks') and seen != peaks:
             raise ValueError('计数矩阵的峰编号未覆盖统一峰集')
         result = {'count': count, 'columns': shown, 'preview': preview}
@@ -248,7 +256,7 @@ class DownstreamResults:
             results = []
             for entry in cached:
                 kind = entry['kind']
-                if entry['status'] == 'ready':
+                if entry['status'] in ('ready', 'preview'):
                     try:
                         path, _ = self.artifact(kind)
                         if isinstance(path, RemoteFile):
@@ -269,11 +277,14 @@ class DownstreamResults:
                 continue
             try:
                 path, filename = self.artifact(kind)
+                preview_only = (kind == 'peak_annotation' and isinstance(path, RemoteFile)
+                                and path.size > REMOTE_ANNOTATION_PREVIEW_BYTES)
                 if kind == 'consensus_peaks':
                     peaks, preview = self.consensus(path)
                 else:
-                    preview = self.table(kind, path, peaks)
-                results.append({**entry, **preview, 'status': 'ready', 'url': f'{self.prefix}/downstream/{kind}', 'filename': filename})
+                    preview = self.table(kind, path, peaks, limit=PREVIEW_LIMIT if preview_only else None)
+                results.append({**entry, **preview, 'status': 'preview' if preview_only else 'ready',
+                                'url': f'{self.prefix}/downstream/{kind}', 'filename': filename})
             except RemoteFileUnavailable as exc:
                 results.append({**entry, 'status': 'unavailable', 'message': str(exc)})
             except (ValueError, OSError, csv.Error, InvalidOperation) as exc:
@@ -290,8 +301,38 @@ def result_report(package_id, case, downstream):
         return f'| {label} | {row["peak_count"]:,} | {row["target"]["frip"]:.2%} | {format(igg["frip"], ".2%") if igg else "—"} |'
 
     report = [f'# CUT&Tag 结果报告 {package_id}', '', f'- 目标样本 {case["sample_id"]}',
-              f'- 参考基因组 {case["reference"]}', f'- 匹配 IgG {case["control_id"] or "未登记"}', '',
-              '## 候选峰和落峰比例', '']
+              f'- 参考基因组 {case["reference"]}', f'- 匹配 IgG {case["control_id"] or "未登记"}']
+    if case.get('version_of'):
+        report.append(f'- 保留的原始交付 {case["version_of"]}')
+    processing = case.get('processing', {})
+    if processing:
+        mode = '标记并保留' if processing['duplicate_mode'] == 'mark' else '移除'
+        start = '双端 FASTQ' if processing['stage'] == 'fastq' else '历史目标 BAM'
+        report.extend(['', '## 处理设置', '', f'从{start}开始，{mode}宿主重复片段。'])
+        for sid, library in processing['libraries'].items():
+            total, kept = library['input_fragments'], library['effective_fragments']
+            duplicates = library['marked_fragments'] if processing['duplicate_mode'] == 'mark' else total - kept
+            scale = (f'用户核对的外标片段数为 {library["spikein_fragments"]:,}，'
+                     f'缩放系数为 10,000 ÷ {library["spikein_fragments"]:,} = {library["scale_factor"]:.8g}。'
+                     if library['spikein_fragments'] else '')
+            report.append(f'- {sid} 处理前有 {total:,} 对片段，{mode} {duplicates:,} 对重复，最终保留 {kept:,} 对。'
+                          f'覆盖轨道使用 {library["normalization"]}，分箱 {library["bin_bp"]} bp。{scale}')
+        report.append('轨道缩放仅用于展示。找峰使用处理后的宿主 BAM。外标计数由使用者提供，跨样本可比性仍需核对。'
+                      if processing['normalization'] == 'Spike-in' else '覆盖轨道用于展示。找峰使用处理后的宿主 BAM。')
+    report.extend(['', '## 候选峰和落峰比例', ''])
+    parameters = case.get('run_parameters', {})
+    for filename, title in (('baseline.bed', '无 IgG'), ('with-igg.bed', '带 IgG')):
+        row = parameters.get(filename)
+        if not row:
+            continue
+        mode = {'narrow': '窄峰', 'broad': '宽峰'}.get(row.get('peak_mode'), '峰型待核对')
+        rule = [title, 'MACS3 BAMPE' if case.get('source') == 'supercomputer' else '', mode]
+        rule.append('q ≤ ' + row['qvalue'] if row.get('qvalue') else 'q 阈值未登记')
+        if row.get('peak_mode') == 'broad':
+            rule.append('宽区域 q ≤ ' + row['broad_cutoff'] if row.get('broad_cutoff') else '宽区域阈值未登记')
+        report.append('- ' + ' · '.join(filter(None, rule)))
+    if parameters:
+        report.extend(['', 'IGV 中的峰区间来自 BED 文件，不能从覆盖曲线高度推算阈值。', ''])
     header = ['| 结果 | 候选峰数 | 目标落峰比例 | IgG 落峰比例 |', '| --- | ---: | ---: | ---: |']
     if case['metrics']:
         report.extend(header + [stats(metric_rows[key], row) for key, row in case['metrics'].items()])
@@ -313,6 +354,7 @@ def result_report(package_id, case, downstream):
     report.extend(['', '## 下游产物', '', '| 产物 | 状态 |', '| --- | --- |'])
     for item in downstream:
         status = (f'已读入 {item["count"]:,} 行' if item['status'] == 'ready' else
+                  f'预览前 {item["count"]:,} 行，完整表留在超算' if item['status'] == 'preview' else
                   {'invalid': '待修正', 'unavailable': '暂不可读'}.get(item['status'], '待交付'))
         report.append(f'| {item["label"]} | {status} |')
     if case['issues']:

@@ -23,6 +23,10 @@ outputs/
 *.bigwig
 *.bed
 *.bed.gz
+!/cuttag_web/hg38-refseq-select.bed.gz
+!/cuttag_web/hg38-refseq-all.bed.gz
+!/cuttag_web/references/hg38-blacklist.v2.bed.gz
+!/cuttag_web/references/hg38-encode3-els.bed.gz
 *.fa
 *.fa.gz
 *.fasta

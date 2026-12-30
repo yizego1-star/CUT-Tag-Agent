@@ -5,5 +5,69 @@ body { margin: 0; padding: 8px; font: 13px/1.5 system-ui, sans-serif; color: #24
 #igv-loci button { padding: 5px 10px; border: 1px solid #bdc9d4; border-radius: 4px; background: #fff; color: #17658d; font: inherit; cursor: pointer; }
 #igv-loci button:hover, #igv-loci button:focus-visible { background: #eef7fc; }
 #igv-status { margin: 4px 0; }
-#igv-browser { min-width: 480px; }
-#igv-browser.paired-tracks { min-width: 0; }
+#igv-browser { min-width: 0; }
+[hidden] { display: none !important; }
+#peak-rules { margin: 10px 0; padding: 9px 12px; border: 1px solid #dfe3e8; border-radius: 5px; overflow-wrap: anywhere; }
+#peak-rules summary, #compare-form summary { color: #17658d; cursor: pointer; font-weight: 600; }
+#peak-rules ul { padding-left: 22px; }
+#peak-rules li { margin: 5px 0; }
+#peak-rules p { margin: 8px 0 0; color: #4e5b6a; }
+body.multi-igv { padding: 0; display: flow-root; }
+#compare-form * { box-sizing: border-box; min-width: 0; }
+#compare-form input, #compare-form select, #compare-form textarea, #compare-form button {
+  font: inherit; border-radius: 5px; border: 1px solid #cbd5de; color: #263647; background: white; padding: 6px 9px;
+}
+#compare-form input:not([type="checkbox"],[type="color"]), #compare-form select, #compare-form textarea { width: 100%; }
+#compare-form input[type="checkbox"] { width: 16px; height: 16px; flex-shrink: 0; accent-color: #17658d; margin: 3px 0 0; }
+#compare-form input[type="color"] { width: 27px; height: 30px; padding: 2px; cursor: pointer; }
+#compare-form button { color: #155f87; white-space: nowrap; cursor: pointer; flex-shrink: 0; }
+#compare-form button:hover:not(:disabled) { background: #eef6fc; border-color: #77a0b7; }
+#compare-form button.primary { background: #17658d; border-color: #17658d; color: white; padding-inline: 18px; }
+#compare-form button.primary:hover:not(:disabled) { background: #104d6d; }
+#compare-form button:disabled { cursor: default; opacity: .52; }
+#compare-form :focus-visible, #peak-rules summary:focus-visible { outline: 2px solid #17658d; outline-offset: 2px; }
+#compare-form .row { display: flex; gap: 10px; justify-content: space-between; align-items: center; }
+#track-picker { border: 1px solid #dfe3e8; border-radius: 6px; padding: 12px 14px; }
+#track-count { margin-left: 12px; color: #536777; font-weight: normal; }
+#compare-form .picker-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 12px; }
+#compare-form .picker-grid > section + section { border-left: 1px solid #e0e7ee; padding-left: 18px; }
+#track-choices, #selected-tracks { max-height: 265px; overflow-y: auto; margin: 8px 0; }
+.track-option { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 8px; }
+.track-option + .track-option { border-top: 1px solid #edf1f4; }
+.track-option label { display: flex; flex: 1 1 210px; align-items: flex-start; gap: 9px; padding: 8px 4px; cursor: pointer; overflow-wrap: anywhere; }
+.track-option small { display: block; color: #526474; font-size: 12px; }
+#compare-form .track-option select { width: auto; max-width: 220px; margin: 3px 0; font-size: 12px; }
+.track-option:has(:checked) { background: #eef6fc; }
+.track-option:has(:disabled) { opacity: .65; }
+#compare-form .selected-row { display: flex; gap: 6px; align-items: center; padding: 5px 3px; }
+#compare-form .selected-row button { padding: 4px; width: 28px; font-size: 15px; }
+#compare-form .selected-row input[type="color"] { flex-shrink: 0; }
+#compare-form .muted, .empty-prompt { color: #5c6c79; }
+#track-help { margin: 6px 0 0; }
+.empty-prompt { padding: 20px 12px; text-align: center; background: #f5f8fa; }
+#track-options { padding: 0; border: 0; margin: 16px 0; }
+#compare-form .options-grid { display: grid; gap: 12px; grid-template-columns: minmax(210px, 2fr) minmax(160px, 1.35fr) minmax(125px, 1fr) auto; align-items: end; }
+#compare-form .options-grid label, #track-highlight label { display: grid; gap: 5px; }
+#compare-form .options-grid :is(input,select,button) { height: 36px; }
+#compare-form .presets, #track-exports { flex-wrap: wrap; margin: 10px 0; }
+#track-presets, #track-genes-label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#track-genes-label label { display: inline-flex; gap: 5px; align-items: center; }
+#compare-form #track-genes-label select { padding: 3px 6px; width: auto; font-size: 12px; }
+#track-presets button { padding: 3px 8px; }
+#track-highlight summary { font-weight: 400; }
+#track-highlight label { margin-top: 8px; }
+#compare-form .warning { color: #974111; overflow-wrap: anywhere; margin: 8px 0; }
+#compare-form .warning:empty { display: none; }
+#track-key { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 10px; }
+#track-key span { padding-left: 6px; border-left: 4px solid; overflow-wrap: anywhere; font-size: 12px; }
+@media (max-width: 780px) {
+  #compare-form .options-grid { grid-template-columns: 1fr 1fr; }
+  #compare-form .picker-grid { grid-template-columns: 1fr; gap: 6px; }
+  #compare-form .picker-grid > section + section { padding: 8px 0 0; border: 0; border-top: 1px solid #e0e7ee; }
+  #track-choices, #selected-tracks { max-height: 200px; }
+}
+@media (max-width: 490px) {
+  #compare-form .options-grid { grid-template-columns: 1fr; }
+  #track-picker { padding: 9px; }
+  #compare-form .selected-row { gap: 3px; }
+}

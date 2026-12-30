@@ -66,6 +66,8 @@ def validate(samples):
         raise ValueError('每组至少需要两份独立生物样本')
     if any(len({s[k].casefold() for s in samples}) != 1 for k in ('target', 'antibody', 'protocol')):
         raise ValueError('请选择靶点、抗体和实验方案一致的样本')
+    if len({s.get('duplicate_mode', '') for s in samples}) > 1:
+        raise ValueError('宿主重复处理方式不一致或未登记。请使用同一处理方式的原交付样本。')
     if any(len({s[k] for s in group}) != 1 for group in pair for k in ('condition', 'group')):
         raise ValueError('每组内部的处理条件和组名需要一致')
     if pair[0][0]['group'].casefold() == pair[1][0]['group'].casefold():

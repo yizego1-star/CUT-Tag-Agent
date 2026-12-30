@@ -377,7 +377,7 @@ def main(source, environment):
         ((k, pid) for k, records in sets.items() for pid, _ in records),
     )
     summary = dict(
-        schema=2,
+        schema=3,
         analysis='differential',
         synthetic=synthetic,
         design=plan['design_digest'],

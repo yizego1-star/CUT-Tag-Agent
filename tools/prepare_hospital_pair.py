@@ -1,4 +1,4 @@
-"""Build a local development case from the verified 261023 target and IgG BAMs."""
+"""Build a local paired CUT&Tag case from verified target and IgG BAMs."""
 import argparse
 from contextlib import contextmanager
 import hashlib
